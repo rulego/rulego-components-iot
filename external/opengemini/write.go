@@ -81,6 +81,8 @@ func (x *WriteNode) Init(ruleConfig types.Config, configuration types.Configurat
 	}, func(client opengemini.Client) error {
 		return client.Close()
 	})
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return nil
 }
 

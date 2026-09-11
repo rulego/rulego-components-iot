@@ -75,6 +75,8 @@ func (x *WriteNode) Init(ruleConfig types.Config, configuration types.Configurat
 		client.Close()
 		return nil
 	})
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return nil
 }
 

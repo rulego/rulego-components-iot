@@ -283,6 +283,8 @@ func (x *OpcUa) Init(ruleConfig types.Config, configuration types.Configuration)
 		}
 		return nil
 	})
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return err
 }
 

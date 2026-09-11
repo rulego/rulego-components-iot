@@ -89,6 +89,8 @@ func (x *WriteNode) Init(ruleConfig types.Config, configuration types.Configurat
 	}, func(db *sql.DB) error {
 		return db.Close()
 	})
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return nil
 }
 

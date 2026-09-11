@@ -493,6 +493,8 @@ func (x *SerialInNode) Init(ruleConfig types.Config, configuration types.Configu
 			return nil
 		})
 	}
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return err
 }
 
@@ -588,6 +590,8 @@ func (x *SerialOutNode) Init(ruleConfig types.Config, configuration types.Config
 			return nil
 		})
 	}
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	if err != nil {
 		return err
 	}
@@ -703,6 +707,8 @@ func (x *SerialRequestNode) Init(ruleConfig types.Config, configuration types.Co
 			return nil
 		})
 	}
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	if err != nil {
 		return err
 	}
@@ -836,6 +842,8 @@ func (x *SerialControlNode) Init(ruleConfig types.Config, configuration types.Co
 			return nil
 		})
 	}
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	if err != nil {
 		return err
 	}

@@ -68,6 +68,8 @@ func (x *WriteNode) Init(ruleConfig types.Config, configuration types.Configurat
 	}, func(client *promwrite.Client) error {
 		return nil
 	})
+	// Enable same-chain connection pool
+	x.SharedNode.BindChain(configuration)
 	return nil
 }
 
