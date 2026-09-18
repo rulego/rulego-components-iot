@@ -119,10 +119,27 @@ type OpcUaClientHolder struct {
 	endpointOptionsPrinted bool
 }
 
-// Printf log output
-func (x *OpcUaClientHolder) Printf(format string, v ...interface{}) {
+func (x *OpcUaClientHolder) debugf(format string, v ...interface{}) {
 	if x.Logger != nil {
-		x.Logger.Printf(format, v...)
+		x.Logger.Debugf(format, v...)
+	}
+}
+
+func (x *OpcUaClientHolder) infof(format string, v ...interface{}) {
+	if x.Logger != nil {
+		x.Logger.Infof(format, v...)
+	}
+}
+
+func (x *OpcUaClientHolder) warnf(format string, v ...interface{}) {
+	if x.Logger != nil {
+		x.Logger.Warnf(format, v...)
+	}
+}
+
+func (x *OpcUaClientHolder) errorf(format string, v ...interface{}) {
+	if x.Logger != nil {
+		x.Logger.Errorf(format, v...)
 	}
 }
 
@@ -259,7 +276,7 @@ func (x *OpcUaClientHolder) createOptions(endpoints []*ua.EndpointDescription) [
 		}
 
 	default: // User cares about both
-		x.Printf("selecting endpoint by secMode: %s, secPolicy: %s", secMode, secPolicy)
+		x.infof("selecting endpoint by secMode: %s, secPolicy: %s", secMode, secPolicy)
 		for _, e := range endpoints {
 			if e.SecurityPolicyURI == secPolicy && e.SecurityMode == secMode && (serverEndpoint == nil || e.SecurityLevel >= serverEndpoint.SecurityLevel) {
 				serverEndpoint = e
@@ -270,7 +287,7 @@ func (x *OpcUaClientHolder) createOptions(endpoints []*ua.EndpointDescription) [
 	if serverEndpoint == nil { // Didn't find an endpoint with matching policy and mode.
 		// log endpoint options only on first failure
 		if !x.endpointOptionsPrinted && x.Logger != nil {
-			x.Printf("unable to find suitable server endpoint with selected sec-policy and sec-mode")
+			x.errorf("unable to find suitable server endpoint with selected sec-policy and sec-mode")
 			x.printEndpointOptions(endpoints)
 			x.endpointOptionsPrinted = true
 		}
@@ -343,7 +360,7 @@ func (x *OpcUaClientHolder) validateEndpointConfig(endpoints []*ua.EndpointDescr
 
 	// log endpoint options only on first failure
 	if !x.endpointOptionsPrinted && x.Logger != nil {
-		x.Printf("OPC UA endpoint validation failed: %v", err)
+		x.errorf("OPC UA endpoint validation failed: %v", err)
 		x.printEndpointOptions(endpoints)
 		x.endpointOptionsPrinted = true
 	}
@@ -352,9 +369,9 @@ func (x *OpcUaClientHolder) validateEndpointConfig(endpoints []*ua.EndpointDescr
 }
 
 func (x *OpcUaClientHolder) printEndpointOptions(endpoints []*ua.EndpointDescription) {
-	x.Printf("Valid options for the endpoint are:")
-	x.Printf("         sec-policy    |    sec-mode     |      auth-modes\n")
-	x.Printf("-----------------------|-----------------|---------------------------\n")
+	x.infof("Valid options for the endpoint are:")
+	x.infof("         sec-policy    |    sec-mode     |      auth-modes\n")
+	x.infof("-----------------------|-----------------|---------------------------\n")
 	for _, e := range endpoints {
 		p := strings.TrimPrefix(e.SecurityPolicyURI, "http://opcfoundation.org/UA/SecurityPolicy#")
 		m := strings.TrimPrefix(e.SecurityMode.String(), "MessageSecurityMode")
@@ -374,7 +391,7 @@ func (x *OpcUaClientHolder) printEndpointOptions(endpoints []*ua.EndpointDescrip
 				tt = append(tt, tok)
 			}
 		}
-		x.Printf("%22s | %-15s | (%s)", p, m, strings.Join(tt, ","))
+		x.infof("%22s | %-15s | (%s)", p, m, strings.Join(tt, ","))
 	}
 }
 

@@ -69,7 +69,7 @@ func (d *driver) WritePoints(ctx context.Context, db string, points []tsdb.Serie
 
 		for k, v := range p.Fields {
 			if !tsdb.ValidFieldValue(v) {
-				d.logger.Printf("[promremote] skip non-numeric field %q (value %v) in measurement %q", k, v, p.Measurement)
+				d.logger.Warnf("[promremote] skip non-numeric field %q (value %v) in measurement %q", k, v, p.Measurement)
 				continue
 			}
 			totalFields++
@@ -115,7 +115,7 @@ func (d *driver) WritePoints(ctx context.Context, db string, points []tsdb.Serie
 					floatVal = 0
 				}
 			default:
-				d.logger.Printf("[promremote] skip non-numeric field %q (value %v) in measurement %q", k, v, p.Measurement)
+				d.logger.Warnf("[promremote] skip non-numeric field %q (value %v) in measurement %q", k, v, p.Measurement)
 				continue
 			}
 

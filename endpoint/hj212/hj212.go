@@ -281,7 +281,7 @@ func (x *HJ212Endpoint) handleConn(conn net.Conn) {
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
 			if len(buf) > maxDataLen+12 { // Overflow protection: discard buffer
-				x.Printf("hj212: buffer overflow from %s, drop connection data", addr)
+				x.warnf("hj212: buffer overflow from %s, drop connection data", addr)
 				buf = buf[:0]
 			}
 			for {
@@ -307,14 +307,14 @@ func (x *HJ212Endpoint) handleConn(conn net.Conn) {
 func (x *HJ212Endpoint) handleFrame(conn net.Conn, from string, raw []byte) {
 	frame, err := ParseFrame(raw)
 	if err != nil {
-		x.Printf("hj212 parse error from %s: %v", from, err)
+		x.errorf("hj212 parse error from %s: %v", from, err)
 		return
 	}
 // Flag bit0=1 means device requires response, immediately write ACK frame
 	if flagVal, ferr := strconv.Atoi(frame.Flag); ferr == nil && flagVal&0x01 != 0 {
 		ack := BuildAckFrame(frame)
 		if _, werr := conn.Write(ack); werr != nil {
-			x.Printf("hj212 write ack to %s error: %v", from, werr)
+			x.errorf("hj212 write ack to %s error: %v", from, werr)
 		}
 	}
 	if x.Router == nil {
@@ -322,7 +322,7 @@ func (x *HJ212Endpoint) handleFrame(conn net.Conn, from string, raw []byte) {
 	}
 	b, err := json.Marshal(frame.Points)
 	if err != nil {
-		x.Printf("hj212 marshal points error: %v", err)
+		x.errorf("hj212 marshal points error: %v", err)
 		return
 	}
 	exchange := &endpointApi.Exchange{
@@ -340,9 +340,26 @@ func (x *HJ212Endpoint) handleFrame(conn net.Conn, from string, raw []byte) {
 	x.DoProcess(x.connCtx, x.Router, exchange)
 }
 
-// Printf logs
-func (x *HJ212Endpoint) Printf(format string, v ...interface{}) {
+func (x *HJ212Endpoint) debugf(format string, v ...interface{}) {
 	if x.RuleConfig.Logger != nil {
-		x.RuleConfig.Logger.Printf(format, v...)
+		x.RuleConfig.Logger.Debugf(format, v...)
+	}
+}
+
+func (x *HJ212Endpoint) infof(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Infof(format, v...)
+	}
+}
+
+func (x *HJ212Endpoint) warnf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Warnf(format, v...)
+	}
+}
+
+func (x *HJ212Endpoint) errorf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Errorf(format, v...)
 	}
 }

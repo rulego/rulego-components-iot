@@ -385,9 +385,27 @@ func (x *OpcUa) Start() error {
 	return nil
 }
 
-func (x *OpcUa) Printf(format string, v ...interface{}) {
+func (x *OpcUa) debugf(format string, v ...interface{}) {
 	if x.RuleConfig.Logger != nil {
-		x.RuleConfig.Logger.Printf(format, v...)
+		x.RuleConfig.Logger.Debugf(format, v...)
+	}
+}
+
+func (x *OpcUa) infof(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Infof(format, v...)
+	}
+}
+
+func (x *OpcUa) warnf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Warnf(format, v...)
+	}
+}
+
+func (x *OpcUa) errorf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Errorf(format, v...)
 	}
 }
 
@@ -398,7 +416,7 @@ func (x *OpcUa) readNodes(router endpointApi.Router) error {
 
 	client, err := x.SharedNode.GetSafely()
 	if err != nil {
-		x.Printf("get shared client error %v ", err)
+		x.warnf("get shared client error %v ", err)
 		x.SharedNode.SetStatus(types.StatusReconnecting, err.Error())
 		return err
 	}
@@ -410,7 +428,7 @@ func (x *OpcUa) readNodes(router endpointApi.Router) error {
 	}
 	data, resp, err := opcuaClient.Read(client, nodeIds, x.RuleConfig.Logger)
 	if err != nil {
-		x.Printf("read nodes error %v ", err)
+		x.warnf("read nodes error %v ", err)
 		x.SharedNode.SetStatus(types.StatusReconnecting, err.Error())
 		if newClient, cerr := x.initClient(); cerr == nil {
 			// Refresh only swaps the reference; the old client's transport and

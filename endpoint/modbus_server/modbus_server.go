@@ -272,10 +272,27 @@ func (x *ModbusServerEndpoint) SetCoils(addr uint16, values []bool) {
 	}
 }
 
-// Printf logs
-func (x *ModbusServerEndpoint) Printf(format string, v ...interface{}) {
+func (x *ModbusServerEndpoint) debugf(format string, v ...interface{}) {
 	if x.RuleConfig.Logger != nil {
-		x.RuleConfig.Logger.Printf(format, v...)
+		x.RuleConfig.Logger.Debugf(format, v...)
+	}
+}
+
+func (x *ModbusServerEndpoint) infof(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Infof(format, v...)
+	}
+}
+
+func (x *ModbusServerEndpoint) warnf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Warnf(format, v...)
+	}
+}
+
+func (x *ModbusServerEndpoint) errorf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Errorf(format, v...)
 	}
 }
 

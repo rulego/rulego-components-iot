@@ -1066,12 +1066,6 @@ func (x *ModbusNode) Desc() string {
 	return "Modbus client for reading/writing registers. Supports TCP and RTU. Routes to Success/Failure"
 }
 
-// Printf prints log
-// Deprecated: use debugf/infof/warnf/errorf instead
-func (x *ModbusNode) Printf(format string, v ...interface{}) {
-	x.infof(format, v...)
-}
-
 func (x *ModbusNode) debugf(format string, v ...interface{}) {
 	if x.RuleConfig.Logger != nil {
 		x.RuleConfig.Logger.Debugf("[Modbus] "+format, v...)

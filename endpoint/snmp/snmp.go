@@ -255,7 +255,7 @@ func (x *SnmpTrapEndpoint) Start() error {
 	go func() {
 		defer x.listenerWg.Done()
 		if err := x.listener.Listen(x.Config.Server); err != nil {
-			x.Printf("snmp trap listen error: %v", err)
+			x.errorf("snmp trap listen error: %v", err)
 		}
 	}()
 	return nil
@@ -278,7 +278,7 @@ func (x *SnmpTrapEndpoint) handleTrap(packet *gosnmp.SnmpPacket, addr *net.UDPAd
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		x.Printf("marshal trap error: %v", err)
+		x.errorf("marshal trap error: %v", err)
 		return
 	}
 	exchange := &endpointApi.Exchange{
@@ -370,9 +370,26 @@ func parseVersion(s string) (gosnmp.SnmpVersion, error) {
 	return 0, fmt.Errorf("unsupported snmp version: %q", s)
 }
 
-// Printf logs
-func (x *SnmpTrapEndpoint) Printf(format string, v ...interface{}) {
+func (x *SnmpTrapEndpoint) debugf(format string, v ...interface{}) {
 	if x.RuleConfig.Logger != nil {
-		x.RuleConfig.Logger.Printf(format, v...)
+		x.RuleConfig.Logger.Debugf(format, v...)
+	}
+}
+
+func (x *SnmpTrapEndpoint) infof(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Infof(format, v...)
+	}
+}
+
+func (x *SnmpTrapEndpoint) warnf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Warnf(format, v...)
+	}
+}
+
+func (x *SnmpTrapEndpoint) errorf(format string, v ...interface{}) {
+	if x.RuleConfig.Logger != nil {
+		x.RuleConfig.Logger.Errorf(format, v...)
 	}
 }
