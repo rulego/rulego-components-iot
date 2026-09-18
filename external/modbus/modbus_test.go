@@ -25,7 +25,7 @@ import (
 	"github.com/rulego/rulego/components/base"
 	"github.com/rulego/rulego/test"
 	"github.com/rulego/rulego/test/assert"
-	"github.com/rulego/rulego/utils/str"
+	"github.com/rulego/rulego/utils/el"
 	"github.com/simonvetter/modbus"
 )
 
@@ -114,10 +114,10 @@ func TestModbusNodeOnMsgInvalidAddress(t *testing.T) {
 		return nil
 	})
 	assert.Nil(t, err)
-	node.addressTemplate = str.NewTemplate(node.Config.Address)
-	node.quantityTemplate = str.NewTemplate(node.Config.Quantity)
-	node.valueTemplate = str.NewTemplate(node.Config.Value)
-	node.regTypeTemplate = str.NewTemplate(node.Config.RegType)
+	node.addressTemplate, _ = el.NewTemplate(node.Config.Address)
+	node.quantityTemplate, _ = el.NewTemplate(node.Config.Quantity)
+	node.valueTemplate, _ = el.NewTemplate(node.Config.Value)
+	node.regTypeTemplate, _ = el.NewTemplate(node.Config.RegType)
 
 	done := make(chan struct{}, 1)
 	test.NodeOnMsg(t, node, []test.Msg{{

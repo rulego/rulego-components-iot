@@ -31,6 +31,7 @@ import (
 	"github.com/rulego/rulego-components-iot/pkg/iot_points"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
+	"github.com/rulego/rulego/utils/el"
 	"github.com/rulego/rulego/utils/str"
 	"github.com/simonvetter/modbus"
 )
@@ -565,10 +566,10 @@ type ModbusNode struct {
 	base.SharedNode[*modbus.ModbusClient]
 	// Node configuration
 	Config           ModbusConfiguration
-	addressTemplate  str.Template
-	quantityTemplate str.Template
-	valueTemplate    str.Template
-	regTypeTemplate  str.Template
+	addressTemplate  el.Template
+	quantityTemplate el.Template
+	valueTemplate    el.Template
+	regTypeTemplate  el.Template
 	reconnectLocker  sync.Mutex
 	// Record current UnitId
 	currentUnitId   uint8
@@ -650,10 +651,19 @@ func (x *ModbusNode) Init(ruleConfig types.Config, configuration types.Configura
 		})
 	}
 	// Initialize templates
-	x.addressTemplate = str.NewTemplate(x.Config.Address)
-	x.quantityTemplate = str.NewTemplate(x.Config.Quantity)
-	x.valueTemplate = str.NewTemplate(x.Config.Value)
-	x.regTypeTemplate = str.NewTemplate(x.Config.RegType)
+	var terr error
+	if x.addressTemplate, terr = el.NewTemplate(x.Config.Address); terr != nil {
+		return terr
+	}
+	if x.quantityTemplate, terr = el.NewTemplate(x.Config.Quantity); terr != nil {
+		return terr
+	}
+	if x.valueTemplate, terr = el.NewTemplate(x.Config.Value); terr != nil {
+		return terr
+	}
+	if x.regTypeTemplate, terr = el.NewTemplate(x.Config.RegType); terr != nil {
+		return terr
+	}
 	// Enable same-chain connection pool
 	x.SharedNode.BindChain(configuration)
 	return err
@@ -997,16 +1007,16 @@ func (x *ModbusNode) getParams(ctx types.RuleContext, msg types.RuleMsg) (*Param
 	)
 	evn := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
 	// Get address
-	if strings.TrimSpace(x.addressTemplate.Execute(evn)) != "" {
-		tmp, err = strconv.ParseUint(x.addressTemplate.Execute(evn), 0, 64)
+	if strings.TrimSpace(x.addressTemplate.ExecuteAsString(evn)) != "" {
+		tmp, err = strconv.ParseUint(x.addressTemplate.ExecuteAsString(evn), 0, 64)
 		if err != nil {
 			return nil, err
 		}
 		address = uint16(tmp)
 	}
 	// Get quantity
-	if strings.TrimSpace(x.quantityTemplate.Execute(evn)) != "" {
-		tmp, err = strconv.ParseUint(x.quantityTemplate.Execute(evn), 0, 64)
+	if strings.TrimSpace(x.quantityTemplate.ExecuteAsString(evn)) != "" {
+		tmp, err = strconv.ParseUint(x.quantityTemplate.ExecuteAsString(evn), 0, 64)
 		if err != nil {
 			return nil, err
 		}
@@ -1014,14 +1024,14 @@ func (x *ModbusNode) getParams(ctx types.RuleContext, msg types.RuleMsg) (*Param
 	}
 
 	// Get regType
-	if strings.TrimSpace(x.regTypeTemplate.Execute(evn)) != "" {
-		tmp, err = strconv.ParseUint(x.regTypeTemplate.Execute(evn), 0, 64)
+	if strings.TrimSpace(x.regTypeTemplate.ExecuteAsString(evn)) != "" {
+		tmp, err = strconv.ParseUint(x.regTypeTemplate.ExecuteAsString(evn), 0, 64)
 		if err != nil {
 			return nil, err
 		}
 		regType = modbus.RegType(tmp)
 	}
-	val = x.valueTemplate.Execute(evn)
+	val = x.valueTemplate.ExecuteAsString(evn)
 	// Update parameters
 	params.Cmd = x.Config.Cmd
 	params.Address = address
@@ -1030,7 +1040,7 @@ func (x *ModbusNode) getParams(ctx types.RuleContext, msg types.RuleMsg) (*Param
 	params.RegType = regType
 
 	// Validate required params: only when address template renders empty counts as unset; protocol address 0 is valid (first register in each area, e.g. holding 40001)
-	if strings.TrimSpace(x.addressTemplate.Execute(evn)) == "" {
+	if strings.TrimSpace(x.addressTemplate.ExecuteAsString(evn)) == "" {
 		return nil, fmt.Errorf("modbus address cannot be empty")
 	}
 	// Write operation requires value parameter
