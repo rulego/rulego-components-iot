@@ -2,7 +2,7 @@
 
 [![Test](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml/badge.svg)](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml)
 
-IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unified acquisition (read/write), time-series storage, and soft-PLC logic control across 10 industrial protocols and 5 TSDB backends. **Compatible with 10+ industrial IoT protocols under one unified data format**: all protocols share the same point configuration structure and acquisition output format; switching protocols only requires changing the `driver` field.
+IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unified acquisition (read/write), time-series storage, and soft-PLC logic control across 10 industrial protocols and 6 TSDB backends. **Compatible with 10+ industrial IoT protocols under one unified data format**: all protocols share the same point configuration structure and acquisition output format; switching protocols only requires changing the `driver` field.
 
 [Doc](https://rulego.cc/en/pages/iot-overview/)
 
@@ -28,9 +28,103 @@ IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unifi
 |--------|-------|-------|-------|
 | OpenGemini | ✅ | ✅ | Line protocol |
 | InfluxDB 2.x | ✅ | ✅ | Flux query |
+| Apache IoTDB | ✅ | ✅ | Table REST v1 / Tree REST v2 |
 | TDengine | ✅ | ✅ | taosRestful (pure Go) |
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | Write-only |
+
+### Apache IoTDB
+
+Apache IoTDB is available through its REST services: the Table model uses `/rest/table/v1/*`, and the Tree model uses `/rest/v2/*`. Enable the REST service (`enable_rest_service=true`, default port `18080`) and pre-create the target database, tables, or time series. For writes, set `timestampPrecision` to the server precision (`ms`, `us`, or `ns`; default `ms`).
+
+Both dedicated nodes (`x/iotdbWrite` / `x/iotdbQuery`) and the generic nodes (`x/tsdbWrite` / `x/tsdbQuery` with `driver: "iotdb"`) are supported.
+
+`batchSize` (default `1024`), `timeoutMs` (default `10000`), and `rowLimit` (query only; `0` uses the server default) are optional.
+
+Table model example:
+
+```sql
+CREATE DATABASE IF NOT EXISTS factory;
+USE factory;
+CREATE TABLE IF NOT EXISTS power_meter (
+    time TIMESTAMP TIME,
+    device_id STRING TAG,
+    site STRING TAG,
+    voltage DOUBLE FIELD,
+    electric_current DOUBLE FIELD
+);
+```
+
+```json
+{
+  "type": "x/tsdbWrite",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "table",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "db": "factory",
+    "timestampPrecision": "ms",
+    "measurement": "power_meter",
+    "tags": [
+      {"key": "device_id", "value": "${metadata.deviceId}"},
+      {"key": "site", "value": "${metadata.site}"}
+    ],
+    "fields": [
+      {"key": "voltage", "source": "voltage"},
+      {"key": "electric_current", "source": "current"}
+    ]
+  }
+}
+```
+
+```json
+{
+  "type": "x/tsdbQuery",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "table",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "db": "factory",
+    "query": "SELECT time, voltage FROM power_meter WHERE device_id = ${metadata.deviceId} ORDER BY time DESC LIMIT 100"
+  }
+}
+```
+
+Tree model example:
+
+```sql
+CREATE DATABASE root.factory;
+CREATE TIMESERIES root.factory.beijing.meter01.voltage WITH DATATYPE=DOUBLE;
+CREATE TIMESERIES root.factory.beijing.meter01.electric_current WITH DATATYPE=DOUBLE;
+```
+
+```json
+{
+  "type": "x/tsdbWrite",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "tree",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "devicePath": "root.factory.${tags.site}.${tags.device}",
+    "tags": [
+      {"key": "site", "value": "${metadata.site}"},
+      {"key": "device", "value": "${metadata.deviceId}"}
+    ],
+    "fields": [
+      {"key": "voltage", "source": "voltage"},
+      {"key": "electric_current", "source": "current"}
+    ]
+  }
+}
+```
+
+For tree queries, use `x/tsdbQuery` (or `x/iotdbQuery`) with `"model": "tree"` and IoTDB tree SQL, for example `SELECT voltage FROM root.factory.beijing.meter01 ORDER BY time DESC LIMIT 100`. Placeholders such as `${metadata.key}` and `${msg.key}` are rendered as SQL scalar literals and should not be wrapped in quotes manually. Writable field types are `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `TEXT`, and `STRING`.
 
 ## Logic Control Components
 

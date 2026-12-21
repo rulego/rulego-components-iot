@@ -2,7 +2,7 @@
 
 [![Test](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml/badge.svg)](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml)
 
-[RuleGo](https://github.com/rulego/rulego) 的 IoT 协议组件库 — 统一采集（读/写）、时序落盘与软 PLC 式逻辑控制，覆盖 10 种工业协议和 5 种时序数据库。**兼容 10+ 种工业 IoT 协议、一套统一格式通用**：所有协议共用同一套点位配置结构与采集输出格式，切换协议只需修改 `driver` 字段。
+[RuleGo](https://github.com/rulego/rulego) 的 IoT 协议组件库 — 统一采集（读/写）、时序落盘与软 PLC 式逻辑控制，覆盖 10 种工业协议和 6 种时序数据库。**兼容 10+ 种工业 IoT 协议、一套统一格式通用**：所有协议共用同一套点位配置结构与采集输出格式，切换协议只需修改 `driver` 字段。
 
 [文档](https://rulego.cc/pages/iot-overview/)
 
@@ -28,9 +28,103 @@
 |------|------|------|------|
 | OpenGemini | ✅ | ✅ | Line protocol |
 | InfluxDB 2.x | ✅ | ✅ | Flux 查询 |
+| Apache IoTDB | ✅ | ✅ | Table REST v1 / Tree REST v2 |
 | TDengine | ✅ | ✅ | taosRestful (纯 Go) |
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | 仅写入 |
+
+### Apache IoTDB
+
+Apache IoTDB 通过 REST 服务接入：Table 模型使用 `/rest/table/v1/*`，Tree 模型使用 `/rest/v2/*`。使用前开启 REST 服务（`enable_rest_service=true`，默认端口 `18080`），并预先创建数据库、表或时间序列。写入时，`timestampPrecision` 需与服务端时间精度一致（`ms`、`us` 或 `ns`，默认 `ms`）。
+
+支持专用节点（`x/iotdbWrite` / `x/iotdbQuery`）和通用节点（`x/tsdbWrite` / `x/tsdbQuery`，配置 `driver: "iotdb"`）。
+
+可选参数：`batchSize`（默认 `1024`）、`timeoutMs`（默认 `10000`）、`rowLimit`（仅查询节点；`0` 使用服务端默认值）。
+
+Table 模型示例：
+
+```sql
+CREATE DATABASE IF NOT EXISTS factory;
+USE factory;
+CREATE TABLE IF NOT EXISTS power_meter (
+    time TIMESTAMP TIME,
+    device_id STRING TAG,
+    site STRING TAG,
+    voltage DOUBLE FIELD,
+    electric_current DOUBLE FIELD
+);
+```
+
+```json
+{
+  "type": "x/tsdbWrite",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "table",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "db": "factory",
+    "timestampPrecision": "ms",
+    "measurement": "power_meter",
+    "tags": [
+      {"key": "device_id", "value": "${metadata.deviceId}"},
+      {"key": "site", "value": "${metadata.site}"}
+    ],
+    "fields": [
+      {"key": "voltage", "source": "voltage"},
+      {"key": "electric_current", "source": "current"}
+    ]
+  }
+}
+```
+
+```json
+{
+  "type": "x/tsdbQuery",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "table",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "db": "factory",
+    "query": "SELECT time, voltage FROM power_meter WHERE device_id = ${metadata.deviceId} ORDER BY time DESC LIMIT 100"
+  }
+}
+```
+
+Tree 模型示例：
+
+```sql
+CREATE DATABASE root.factory;
+CREATE TIMESERIES root.factory.beijing.meter01.voltage WITH DATATYPE=DOUBLE;
+CREATE TIMESERIES root.factory.beijing.meter01.electric_current WITH DATATYPE=DOUBLE;
+```
+
+```json
+{
+  "type": "x/tsdbWrite",
+  "configuration": {
+    "driver": "iotdb",
+    "model": "tree",
+    "server": "http://127.0.0.1:18080",
+    "username": "root",
+    "password": "root",
+    "devicePath": "root.factory.${tags.site}.${tags.device}",
+    "tags": [
+      {"key": "site", "value": "${metadata.site}"},
+      {"key": "device", "value": "${metadata.deviceId}"}
+    ],
+    "fields": [
+      {"key": "voltage", "source": "voltage"},
+      {"key": "electric_current", "source": "current"}
+    ]
+  }
+}
+```
+
+Tree 模型查询使用 `x/tsdbQuery`（或 `x/iotdbQuery`），配置 `"model": "tree"` 和 IoTDB Tree SQL，例如 `SELECT voltage FROM root.factory.beijing.meter01 ORDER BY time DESC LIMIT 100`。`${metadata.key}` 和 `${msg.key}` 占位符会按 SQL 标量字面量渲染，不要在 SQL 中再手工加引号。可写字段类型为 `BOOLEAN`、`INT32`、`INT64`、`FLOAT`、`DOUBLE`、`TEXT` 和 `STRING`。
 
 ## 逻辑控制组件
 

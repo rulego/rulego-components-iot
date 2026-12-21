@@ -45,7 +45,7 @@ type QueryResult struct {
 
 // Driver time-series database driver interface.
 // db parameter is storage container identifier, each driver interprets it: OpenGemini=database, InfluxDB=bucket (bound at construction, WritePoints db parameter can be ignored),
-// TDengine=db, TimescaleDB=schema, PromRemote unused.
+// TDengine=db, TimescaleDB=schema, IoTDB=table database (unused by the tree model), PromRemote unused.
 type Driver interface {
 	// WritePoints batch writes time-series points.
 	WritePoints(ctx context.Context, db string, points []SeriesPoint) error

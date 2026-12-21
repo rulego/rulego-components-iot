@@ -34,7 +34,7 @@ func init() {
 
 // Config defines the universal TSDB write configuration.
 type Config struct {
-	Driver string `json:"driver" label:"Driver" desc:"TSDB driver: opengemini, influxdb, tdengine, promremote, timescaledb" required:"true"`
+	Driver string `json:"driver" label:"Driver" desc:"TSDB driver: opengemini, influxdb, iotdb, tdengine, promremote, timescaledb" required:"true"`
 	// Acquisition data mapping (optional). When Measurement is configured, input is projected as SeriesPoint from acquisition point array;
 	// when not configured, input must be SeriesPoint format (passed through as-is).
 	tsdb.AcquisitionMapping `json:",squash"`
@@ -75,6 +75,8 @@ func (x *Node) Init(ruleConfig types.Config, configuration types.Configuration) 
 		return x.initDelegate(ruleConfig, configuration, "x/opengeminiWrite")
 	case "influxdb":
 		return x.initDelegate(ruleConfig, configuration, "x/influxdbWrite")
+	case "iotdb":
+		return x.initDelegate(ruleConfig, configuration, "x/iotdbWrite")
 	case "tdengine":
 		return x.initDelegate(ruleConfig, configuration, "x/tdengineWrite")
 	case "promremote":
@@ -125,5 +127,5 @@ func (x *Node) Destroy() {
 
 // Desc returns the component description.
 func (x *Node) Desc() string {
-	return "Universal time-series database write node. Supports OpenGemini, InfluxDB, TDengine, PromRemote, and TimescaleDB."
+	return "Universal time-series database write node. Supports OpenGemini, InfluxDB, Apache IoTDB, TDengine, PromRemote, and TimescaleDB."
 }

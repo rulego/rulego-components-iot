@@ -19,6 +19,7 @@ package tsdb
 
 import (
 	_ "github.com/rulego/rulego-components-iot/external/influxdb"
+	_ "github.com/rulego/rulego-components-iot/external/iotdb"
 	_ "github.com/rulego/rulego-components-iot/external/opengemini"
 	_ "github.com/rulego/rulego-components-iot/external/promremote"
 	_ "github.com/rulego/rulego-components-iot/external/tdengine"
