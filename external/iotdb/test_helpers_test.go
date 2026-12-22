@@ -17,6 +17,7 @@
 package iotdb
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -58,6 +59,42 @@ func writeJSON(w http.ResponseWriter, status int, value interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// withPrecision answers SHOW VARIABLES on both REST query paths with the given
+// timestamp precision and forwards every other request to next.
+func withPrecision(precision string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == pathTableQuery || r.URL.Path == pathTreeQuery {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var request map[string]interface{}
+			_ = json.Unmarshal(body, &request)
+			if sql, _ := request["sql"].(string); sql == "SHOW VARIABLES" {
+				if r.URL.Path == pathTableQuery {
+					writeJSON(w, http.StatusOK, map[string]interface{}{
+						"column_names": []string{"Variable", "Value"},
+						"data_types":   []string{"TEXT", "TEXT"},
+						"values":       [][]string{{"ClusterName", "defaultCluster"}, {"TimestampPrecision", precision}},
+					})
+				} else {
+					writeJSON(w, http.StatusOK, map[string]interface{}{
+						"expressions":  nil,
+						"column_names": []string{"Variable", "Value"},
+						"data_types":   nil,
+						"timestamps":   nil,
+						"values":       [][]string{{"ClusterName", "TimestampPrecision"}, {"defaultCluster", precision}},
+					})
+				}
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func readRequestObject(r *http.Request) (map[string]interface{}, error) {

@@ -78,10 +78,8 @@ func TestE2EChain_IoTDB(t *testing.T) {
 	if password == "" {
 		password = "root"
 	}
+	// Empty uses the server precision.
 	precision := os.Getenv("E2E_IOTDB_TIMESTAMP_PRECISION")
-	if precision == "" {
-		precision = "ms"
-	}
 
 	db := fmt.Sprintf("rg_e2e_chain_%d", time.Now().UnixNano())
 	iotdbE2EPost(t, serverURL, "/rest/table/v1/nonQuery", username, password, map[string]interface{}{
@@ -157,10 +155,8 @@ func TestE2EChain_IoTDBTree(t *testing.T) {
 	if password == "" {
 		password = "root"
 	}
+	// Empty uses the server precision.
 	precision := os.Getenv("E2E_IOTDB_TIMESTAMP_PRECISION")
-	if precision == "" {
-		precision = "ms"
-	}
 
 	dbName := fmt.Sprintf("rg_e2e_chain_tree_%d", time.Now().UnixNano())
 	dbPath := "root." + dbName

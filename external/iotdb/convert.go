@@ -37,13 +37,15 @@ const (
 )
 
 var writableDataTypes = map[string]struct{}{
-	"BOOLEAN": {},
-	"INT32":   {},
-	"INT64":   {},
-	"FLOAT":   {},
-	"DOUBLE":  {},
-	"TEXT":    {},
-	"STRING":  {},
+	"BOOLEAN":   {},
+	"INT32":     {},
+	"INT64":     {},
+	"FLOAT":     {},
+	"DOUBLE":    {},
+	"TEXT":      {},
+	"STRING":    {},
+	"TIMESTAMP": {},
+	"DATE":      {},
 }
 
 func normalizeModel(value string) (string, error) {
@@ -114,7 +116,9 @@ func isWritableDataType(value string) bool {
 	return ok
 }
 
-func coerceFieldValue(value interface{}, dataType string) (interface{}, error) {
+// coerceFieldValue converts a field value to the JSON value expected by the REST
+// API for dataType. precision is the server timestamp precision.
+func coerceFieldValue(value interface{}, dataType, precision string) (interface{}, error) {
 	dataType = normalizeDataType(dataType)
 	if !isWritableDataType(dataType) {
 		return nil, fmt.Errorf("data type %s is not writable", dataType)
@@ -148,6 +152,10 @@ func coerceFieldValue(value interface{}, dataType string) (interface{}, error) {
 			return nil, fmt.Errorf("expected %s, got %T", dataType, value)
 		}
 		return v, nil
+	case "TIMESTAMP":
+		return coerceTimestampField(value, precision)
+	case "DATE":
+		return coerceDateField(value)
 	default:
 		return nil, fmt.Errorf("data type %s is not writable", dataType)
 	}
@@ -324,15 +332,82 @@ func anyList(value interface{}) ([]interface{}, error) {
 	return list, nil
 }
 
-func checkColumnNames(columns []string) error {
+// uniqueColumnNames keeps the first occurrence of a result column name and
+// renames later duplicates to name#2, name#3, ... so that every value stays
+// addressable in the row maps.
+func uniqueColumnNames(columns []string) []string {
 	seen := make(map[string]struct{}, len(columns))
 	for _, column := range columns {
-		if _, ok := seen[column]; ok {
-			return fmt.Errorf("duplicate result column %q", column)
-		}
 		seen[column] = struct{}{}
 	}
-	return nil
+	if len(seen) == len(columns) {
+		return columns
+	}
+	result := make([]string, len(columns))
+	used := make(map[string]struct{}, len(columns))
+	for i, column := range columns {
+		if _, duplicate := used[column]; !duplicate {
+			used[column] = struct{}{}
+			result[i] = column
+			continue
+		}
+		for n := 2; ; n++ {
+			candidate := column + "#" + strconv.Itoa(n)
+			if _, taken := used[candidate]; taken {
+				continue
+			}
+			if _, original := seen[candidate]; original {
+				continue
+			}
+			used[candidate] = struct{}{}
+			result[i] = candidate
+			break
+		}
+	}
+	return result
+}
+
+// coerceTimestampField accepts an integer epoch value in the server precision
+// or an RFC 3339 string, which is converted to the server precision.
+func coerceTimestampField(value interface{}, precision string) (int64, error) {
+	if text, ok := value.(string); ok {
+		trimmed := strings.TrimSpace(text)
+		if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+			return convertTimestamp(parsed.UnixNano(), precision)
+		}
+		return parseIntegerString(trimmed, 64)
+	}
+	return coerceInteger(value, 64)
+}
+
+// coerceDateField accepts "YYYY-MM-DD" or the integer form YYYYMMDD and
+// returns the YYYYMMDD integer used by the REST API.
+func coerceDateField(value interface{}) (int64, error) {
+	var year, month, day int
+	switch v := value.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if parsed, err := time.Parse("2006-01-02", trimmed); err == nil {
+			year, month, day = parsed.Year(), int(parsed.Month()), parsed.Day()
+			break
+		}
+		n, err := parseIntegerString(trimmed, 32)
+		if err != nil {
+			return 0, fmt.Errorf("invalid DATE value %q, expected YYYY-MM-DD", v)
+		}
+		year, month, day = int(n/10000), int(n/100%100), int(n%100)
+	default:
+		n, err := coerceInteger(value, 32)
+		if err != nil {
+			return 0, fmt.Errorf("invalid DATE value: %w", err)
+		}
+		year, month, day = int(n/10000), int(n/100%100), int(n%100)
+	}
+	date := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if year < 1000 || year > 9999 || date.Year() != year || int(date.Month()) != month || date.Day() != day {
+		return 0, fmt.Errorf("invalid DATE value %04d-%02d-%02d", year, month, day)
+	}
+	return int64(year*10000 + month*100 + day), nil
 }
 
 func decodeTableRows(response map[string]interface{}) ([]string, []map[string]interface{}, error) {
@@ -343,9 +418,7 @@ func decodeTableRows(response map[string]interface{}) ([]string, []map[string]in
 	if columns == nil {
 		return nil, nil, fmt.Errorf("missing column_names")
 	}
-	if err := checkColumnNames(columns); err != nil {
-		return nil, nil, err
-	}
+	columns = uniqueColumnNames(columns)
 	dataTypes, err := stringList(response["data_types"])
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid data_types: %w", err)
@@ -387,9 +460,7 @@ func decodeColumnarRows(response map[string]interface{}) ([]string, []map[string
 	if columns == nil {
 		return nil, nil, fmt.Errorf("missing column_names")
 	}
-	if err := checkColumnNames(columns); err != nil {
-		return nil, nil, err
-	}
+	columns = uniqueColumnNames(columns)
 	dataTypes, err := stringList(response["data_types"])
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid data_types: %w", err)

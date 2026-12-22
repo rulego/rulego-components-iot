@@ -35,25 +35,16 @@
 
 ### Apache IoTDB
 
-Apache IoTDB 通过 REST 服务接入：Table 模型使用 `/rest/table/v1/*`，Tree 模型使用 `/rest/v2/*`。使用前开启 REST 服务（`enable_rest_service=true`，默认端口 `18080`），并预先创建数据库、表或时间序列。写入时，`timestampPrecision` 需与服务端时间精度一致（`ms`、`us` 或 `ns`，默认 `ms`）。
+支持 Apache IoTDB 2.0.x，通过 REST 服务接入（`enable_rest_service=true`，默认端口 `18080`）：Table 模型使用 `/rest/table/v1/*`，Tree 模型使用 `/rest/v2/*`。可使用专用节点 `x/iotdbWrite` / `x/iotdbQuery`，或在通用节点中配置 `"driver": "iotdb"`。写入前需预先创建数据库、表或时间序列。
 
-支持专用节点（`x/iotdbWrite` / `x/iotdbQuery`）和通用节点（`x/tsdbWrite` / `x/tsdbQuery`，配置 `driver: "iotdb"`）。
-
-可选参数：`batchSize`（默认 `1024`）、`timeoutMs`（默认 `10000`）、`rowLimit`（仅查询节点；`0` 使用服务端默认值）。
-
-Table 模型示例：
-
-```sql
-CREATE DATABASE IF NOT EXISTS factory;
-USE factory;
-CREATE TABLE IF NOT EXISTS power_meter (
-    time TIMESTAMP TIME,
-    device_id STRING TAG,
-    site STRING TAG,
-    voltage DOUBLE FIELD,
-    electric_current DOUBLE FIELD
-);
-```
+| 配置项 | 说明 |
+|--------|------|
+| `model` | `table`（默认）或 `tree` |
+| `db` | 数据库，Table 模型必填 |
+| `devicePath` | Tree 模型设备路径模板，例如 `root.factory.${tags.site}.${tags.device}` |
+| `timestampPrecision` | 留空时使用服务端 `timestamp_precision`（通过 `SHOW VARIABLES` 读取，无 SYSTEM 权限的账号按 `now()` 量级判断）；配置值与服务端不一致时拒绝写入 |
+| `batchSize` / `timeoutMs` / `schemaCacheTtlMs` | 每个请求的行数（`1024`）、HTTP 超时（`10000`）、表结构缓存有效期（`60000`，负数关闭） |
+| `rowLimit` | 仅查询：单次查询允许返回的最大行数，超出时服务端返回错误 708 |
 
 ```json
 {
@@ -65,66 +56,19 @@ CREATE TABLE IF NOT EXISTS power_meter (
     "username": "root",
     "password": "root",
     "db": "factory",
-    "timestampPrecision": "ms",
     "measurement": "power_meter",
-    "tags": [
-      {"key": "device_id", "value": "${metadata.deviceId}"},
-      {"key": "site", "value": "${metadata.site}"}
-    ],
-    "fields": [
-      {"key": "voltage", "source": "voltage"},
-      {"key": "electric_current", "source": "current"}
-    ]
+    "tags": [{"key": "device_id", "value": "${metadata.deviceId}"}],
+    "fields": [{"key": "voltage", "source": "voltage"}]
   }
 }
 ```
 
-```json
-{
-  "type": "x/tsdbQuery",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "table",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "db": "factory",
-    "query": "SELECT time, voltage FROM power_meter WHERE device_id = ${metadata.deviceId} ORDER BY time DESC LIMIT 100"
-  }
-}
-```
-
-Tree 模型示例：
-
-```sql
-CREATE DATABASE root.factory;
-CREATE TIMESERIES root.factory.beijing.meter01.voltage WITH DATATYPE=DOUBLE;
-CREATE TIMESERIES root.factory.beijing.meter01.electric_current WITH DATATYPE=DOUBLE;
-```
-
-```json
-{
-  "type": "x/tsdbWrite",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "tree",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "devicePath": "root.factory.${tags.site}.${tags.device}",
-    "tags": [
-      {"key": "site", "value": "${metadata.site}"},
-      {"key": "device", "value": "${metadata.deviceId}"}
-    ],
-    "fields": [
-      {"key": "voltage", "source": "voltage"},
-      {"key": "electric_current", "source": "current"}
-    ]
-  }
-}
-```
-
-Tree 模型查询使用 `x/tsdbQuery`（或 `x/iotdbQuery`），配置 `"model": "tree"` 和 IoTDB Tree SQL，例如 `SELECT voltage FROM root.factory.beijing.meter01 ORDER BY time DESC LIMIT 100`。`${metadata.key}` 和 `${msg.key}` 占位符会按 SQL 标量字面量渲染，不要在 SQL 中再手工加引号。可写字段类型为 `BOOLEAN`、`INT32`、`INT64`、`FLOAT`、`DOUBLE`、`TEXT` 和 `STRING`。
+- Table 模型名称不区分大小写：`deviceId` 匹配列 `deviceid`；仅大小写不同的两个键会被拒绝。FIELD 类型支持 `BOOLEAN`、`INT32`、`INT64`、`FLOAT`、`DOUBLE`、`TEXT`、`STRING`、`TIMESTAMP`（服务端精度的整数或 RFC 3339）和 `DATE`（`YYYY-MM-DD`）。写入不会覆盖已有 ATTRIBUTE 值。
+- Tree 模型：tags 用于填充 `devicePath`，fields 对应设备下的测点；SeriesPoint 输入（含 `fields` 对象）按原样写入。
+- 未带时间戳的行使用当前时间；同一节点写入的多条此类行按服务端精度依次递增（相差一个精度单位），窗口输出的多行不会互相覆盖。
+- 表和设备结构按节点缓存；遇到未知列或结构类错误时刷新一次后重试。
+- 一条消息可能拆成多个写入请求（按表和字段组合、Tree 设备或 `batchSize`）。后续请求失败时，同一消息中已成功的请求不会回滚，消息走 Failure。
+- 查询占位符 `${metadata.key}` / `${msg.path}` 会转义：在引号外，数字及 `2`、`1767225602000` 这类十进制字符串按数字渲染，其他字符串按带引号的字面量渲染，因此 `LIMIT ${metadata.n}`、`time >= ${metadata.start}` 可直接使用；在引号内（`'${metadata.id}'`）按所在引号就地转义，其他驱动的查询写法可以沿用。使用 `${str:metadata.id}` 强制按字符串、`${num:metadata.n}` 要求为数字。结果中重名的列返回为 `name#2`、`name#3`。
 
 ## 逻辑控制组件
 

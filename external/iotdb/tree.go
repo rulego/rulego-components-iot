@@ -202,7 +202,7 @@ func (d *driver) loadTreeDeviceSchema(ctx context.Context, quotedPath string, co
 		return nil, err
 	}
 	if len(rows) == 0 {
-		return nil, fmt.Errorf("device %q does not exist", strings.Join(components, "."))
+		return nil, schemaMismatch("device %q does not exist", strings.Join(components, "."))
 	}
 	alignedIndex := findColumn(columns, "IsAligned")
 	if alignedIndex < 0 {
@@ -275,10 +275,42 @@ func parseBoolValue(value interface{}) (bool, error) {
 	}
 }
 
+// treeSchemaFor returns the device schema, from the node cache when allowed.
+// hits collects the cache keys that were served from the cache.
+func (d *driver) treeSchemaFor(ctx context.Context, quotedPath string, components []string, useCache bool, hits map[string]struct{}) (*treeDeviceSchema, error) {
+	key := deviceCacheKey(quotedPath)
+	if useCache {
+		if cached, ok := d.options.schemas.get(key); ok {
+			hits[key] = struct{}{}
+			return cached.(*treeDeviceSchema), nil
+		}
+	}
+	schema, err := d.loadTreeDeviceSchema(ctx, quotedPath, components)
+	if err != nil {
+		return nil, err
+	}
+	d.options.schemas.put(key, schema)
+	return schema, nil
+}
+
 func (d *driver) writeTreePoints(ctx context.Context, points []tsdb.SeriesPoint) error {
 	if d.options.deviceTemplate == nil {
 		return fmt.Errorf("iotdb: devicePath is required for the tree model")
 	}
+	times, err := d.pointTimes(points)
+	if err != nil {
+		return err
+	}
+	hits := make(map[string]struct{})
+	err = d.writeTreeOnce(ctx, points, times, true, hits)
+	if err != nil && len(hits) > 0 && shouldRefreshSchema(err) {
+		d.options.schemas.invalidate(mapKeys(hits)...)
+		err = d.writeTreeOnce(ctx, points, times, false, make(map[string]struct{}))
+	}
+	return err
+}
+
+func (d *driver) writeTreeOnce(ctx context.Context, points []tsdb.SeriesPoint, times []int64, useCache bool, hits map[string]struct{}) error {
 	schemas := make(map[string]*treeDeviceSchema)
 	seenKeys := make(map[string]struct{})
 	writePoints := make([]treeWritePoint, 0, len(points))
@@ -291,7 +323,7 @@ func (d *driver) writeTreePoints(ctx context.Context, points []tsdb.SeriesPoint)
 		}
 		schema := schemas[quotedPath]
 		if schema == nil {
-			loaded, err := d.loadTreeDeviceSchema(ctx, quotedPath, components)
+			loaded, err := d.treeSchemaFor(ctx, quotedPath, components, useCache, hits)
 			if err != nil {
 				return fmt.Errorf("iotdb: devicePath %q: %w", strings.Join(components, "."), err)
 			}
@@ -307,9 +339,9 @@ func (d *driver) writeTreePoints(ctx context.Context, points []tsdb.SeriesPoint)
 			}
 			dataType, ok := schema.types[name]
 			if !ok {
-				return fmt.Errorf("iotdb: point %d has unknown measurement %q for device %q", i, name, strings.Join(components, "."))
+				return schemaMismatch("iotdb: point %d has unknown measurement %q for device %q", i, name, strings.Join(components, "."))
 			}
-			converted, err := coerceFieldValue(value, dataType)
+			converted, err := coerceFieldValue(value, dataType, d.precision)
 			if err != nil {
 				return fmt.Errorf("iotdb: device %q measurement %q: %w", strings.Join(components, "."), name, err)
 			}
@@ -321,10 +353,7 @@ func (d *driver) writeTreePoints(ctx context.Context, points []tsdb.SeriesPoint)
 		}
 		sort.Strings(fieldNames)
 
-		timestamp, err := convertTimestamp(point.Timestamp, d.options.timestampPrecision)
-		if err != nil {
-			return err
-		}
+		timestamp := times[i]
 		for _, name := range fieldNames {
 			key := encodeKeyParts(quotedPath, name, strconv.FormatInt(timestamp, 10))
 			if _, duplicate := seenKeys[key]; duplicate {
@@ -346,7 +375,7 @@ func (d *driver) writeTreePoints(ctx context.Context, points []tsdb.SeriesPoint)
 
 	batchSize := d.options.batchSize
 	if batchSize <= 0 {
-		batchSize = 1024
+		batchSize = defaultBatchSize
 	}
 	if len(devices) == 1 {
 		return d.writeTreeTablets(ctx, writePoints, schemas, batchSize)
@@ -523,10 +552,7 @@ func decodeTreeExpressionResponse(response map[string]interface{}, expressions [
 	}
 	withTime := timestamps != nil && (len(timestamps) > 0 || !hasValueRows)
 	if withTime {
-		columns := append([]string{"time"}, expressions...)
-		if err := checkColumnNames(columns); err != nil {
-			return nil, err
-		}
+		columns := uniqueColumnNames(append([]string{"time"}, expressions...))
 		if len(values) != 0 && len(values) != len(expressions) {
 			return nil, fmt.Errorf("iotdb: tree values has %d columns, expected %d", len(values), len(expressions))
 		}
@@ -555,8 +581,9 @@ func decodeTreeExpressionResponse(response map[string]interface{}, expressions [
 				return nil, fmt.Errorf("iotdb: tree timestamp at row %d: %w", rowIndex, err)
 			}
 			row := make(map[string]interface{}, len(columns))
-			row["time"] = timeValue
-			for i, name := range expressions {
+			row[columns[0]] = timeValue
+			for i := range expressions {
+				name := columns[i+1]
 				value, err := convertQueryValue(columnValues[i][rowIndex], dataTypeAt(dataTypes, i))
 				if err != nil {
 					return nil, fmt.Errorf("iotdb: tree column %q: %w", name, err)
@@ -568,9 +595,7 @@ func decodeTreeExpressionResponse(response map[string]interface{}, expressions [
 		return &tsdb.QueryResult{Columns: columns, Rows: rows}, nil
 	}
 
-	if err := checkColumnNames(expressions); err != nil {
-		return nil, err
-	}
+	expressions = uniqueColumnNames(expressions)
 	if len(values) != 0 && len(values) != len(expressions) {
 		return nil, fmt.Errorf("iotdb: tree values has %d columns, expected %d", len(values), len(expressions))
 	}

@@ -45,7 +45,7 @@ const describeTestTable = `{
 func TestWriteNodeTableAcquisitionMapping(t *testing.T) {
 	schema := mustJSONObject(t, describeTestTable)
 	inserted := make(chan map[string]interface{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withPrecision(precisionMS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case pathTableQuery:
 			request, err := readRequestObject(r)
@@ -70,7 +70,7 @@ func TestWriteNodeTableAcquisitionMapping(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	registry := &types.SafeComponentSlice{}
@@ -137,7 +137,7 @@ func TestWriteNodeTreeAcquisitionMapping(t *testing.T) {
 		]
 	}`)
 	inserted := make(chan map[string]interface{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withPrecision(precisionMS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case pathTreeQuery:
 			request, err := readRequestObject(r)
@@ -165,7 +165,7 @@ func TestWriteNodeTreeAcquisitionMapping(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	registry := &types.SafeComponentSlice{}
@@ -215,7 +215,7 @@ func TestWriteNodeTreeAcquisitionMapping(t *testing.T) {
 func TestWriteNodeTableValidationErrors(t *testing.T) {
 	schema := mustJSONObject(t, describeTestTable)
 	inserted := make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withPrecision(precisionMS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case pathTableQuery:
 			writeJSON(w, http.StatusOK, schema)
@@ -225,7 +225,7 @@ func TestWriteNodeTableValidationErrors(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	registry := &types.SafeComponentSlice{}
@@ -281,7 +281,7 @@ func TestWriteNodeTableValidationErrors(t *testing.T) {
 
 func TestWriteNodeRoutesServerErrorsToFailure(t *testing.T) {
 	schema := mustJSONObject(t, describeTestTable)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withPrecision(precisionMS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case pathTableQuery:
 			writeJSON(w, http.StatusOK, schema)
@@ -290,7 +290,7 @@ func TestWriteNodeRoutesServerErrorsToFailure(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	registry := &types.SafeComponentSlice{}

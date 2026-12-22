@@ -107,7 +107,9 @@ func (x *Node) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	if x.delegate == nil {
 		return
 	}
-	if x.Config.Enabled() {
+	// The iotdb write node applies the same mapping configuration itself and
+	// keeps rows without a timestamp distinguishable, so it receives raw input.
+	if x.Config.Enabled() && x.Config.Driver != "iotdb" {
 		env := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
 		if mapped, ok := x.Config.MapData(msg.GetData(), env); ok {
 			msg.SetDataType(types.JSON)

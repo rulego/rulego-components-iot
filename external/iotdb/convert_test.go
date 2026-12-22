@@ -78,30 +78,36 @@ func TestCoerceFieldValue(t *testing.T) {
 		{"double", "25.5", "DOUBLE", 25.5},
 		{"text", "line1\nline2 'q'", "TEXT", "line1\nline2 'q'"},
 		{"string", "abc", "STRING", "abc"},
+		{"date string", "2024-02-29", "DATE", int64(20240229)},
+		{"date integer", float64(20240101), "DATE", int64(20240101)},
+		{"timestamp integer", float64(1767225600123), "TIMESTAMP", int64(1767225600123)},
+		{"timestamp RFC 3339", "2026-01-01T00:00:00.123Z", "TIMESTAMP", int64(1767225600123)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := coerceFieldValue(tc.value, tc.dataType)
+			got, err := coerceFieldValue(tc.value, tc.dataType, precisionMS)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expected, got)
 		})
 	}
 
-	_, err := coerceFieldValue(float64(9007199254740992), "INT64")
+	_, err := coerceFieldValue(float64(9007199254740992), "INT64", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue("9007199254740992", "INT64")
+	_, err = coerceFieldValue("9007199254740992", "INT64", precisionMS)
 	assert.NoError(t, err)
-	_, err = coerceFieldValue(math.NaN(), "DOUBLE")
+	_, err = coerceFieldValue(math.NaN(), "DOUBLE", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue("1e39", "FLOAT")
+	_, err = coerceFieldValue("1e39", "FLOAT", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue("1e-50", "FLOAT")
+	_, err = coerceFieldValue("1e-50", "FLOAT", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue(1.5, "INT32")
+	_, err = coerceFieldValue(1.5, "INT32", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue(1, "STRING")
+	_, err = coerceFieldValue(1, "STRING", precisionMS)
 	assert.Error(t, err)
-	_, err = coerceFieldValue("2024-01-01", "DATE")
+	_, err = coerceFieldValue("2024-02-30", "DATE", precisionMS)
+	assert.Error(t, err)
+	_, err = coerceFieldValue([]byte("x"), "BLOB", precisionMS)
 	assert.Error(t, err)
 }
 
@@ -180,6 +186,111 @@ func TestRenderQueryTemplate(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestRenderQueryTemplateTyping(t *testing.T) {
+	env := map[string]interface{}{
+		"metadata": map[string]string{
+			"n":     "2",
+			"start": "1767225602000",
+			"ratio": "-0.5",
+			"code":  "007",
+			"id":    "123",
+			"name":  "a'b\"c`d",
+			"bad":   "1 OR 1=1",
+		},
+	}
+	cases := []struct {
+		query    string
+		expected string
+	}{
+		{"SELECT * FROM t LIMIT ${metadata.n}", "SELECT * FROM t LIMIT 2"},
+		{"SELECT * FROM t WHERE time >= ${metadata.start}", "SELECT * FROM t WHERE time >= 1767225602000"},
+		{"SELECT * FROM t WHERE v > ${metadata.ratio}", "SELECT * FROM t WHERE v > -0.5"},
+		{"SELECT * FROM t WHERE code = ${metadata.code}", "SELECT * FROM t WHERE code = '007'"},
+		{"SELECT * FROM t WHERE id = ${str:metadata.id}", "SELECT * FROM t WHERE id = '123'"},
+		{"SELECT * FROM t WHERE code = ${num:metadata.code}", "SELECT * FROM t WHERE code = 007"},
+		{"SELECT * FROM t WHERE id = '${metadata.id}'", "SELECT * FROM t WHERE id = '123'"},
+		{"SELECT * FROM t WHERE n = '${metadata.name}'", "SELECT * FROM t WHERE n = 'a''b\"c`d'"},
+		{"SELECT * FROM t WHERE n = 'x-${metadata.name}-y'", "SELECT * FROM t WHERE n = 'x-a''b\"c`d-y'"},
+		{`SELECT "${metadata.name}" FROM t`, `SELECT "a'b""c` + "`" + `d" FROM t`},
+		{"SELECT v FROM root.`${metadata.name}`", "SELECT v FROM root.`a'b\"c``d`"},
+		{"SELECT * FROM t WHERE a = 'it''s' AND b = ${metadata.bad}", "SELECT * FROM t WHERE a = 'it''s' AND b = '1 OR 1=1'"},
+	}
+	for _, tc := range cases {
+		rendered, err := renderQueryTemplate(tc.query, env)
+		require.NoError(t, err, tc.query)
+		assert.Equal(t, tc.expected, rendered, tc.query)
+	}
+	_, err := renderQueryTemplate("SELECT * FROM t LIMIT ${num:metadata.bad}", env)
+	assert.Error(t, err)
+	_, err = renderQueryTemplate("SELECT * FROM t WHERE v = '${num:metadata.name}'", env)
+	assert.Error(t, err)
+}
+
+func TestUniqueColumnNames(t *testing.T) {
+	assert.Equal(t, []string{"a", "b"}, uniqueColumnNames([]string{"a", "b"}))
+	assert.Equal(t, []string{"v", "v#2", "v#3"}, uniqueColumnNames([]string{"v", "v", "v"}))
+	assert.Equal(t, []string{"v", "v#2", "v#3"}, uniqueColumnNames([]string{"v", "v#2", "v"}))
+}
+
+func TestPrecisionFromMagnitude(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	cases := map[int64]string{
+		now.UnixMilli():                          precisionMS,
+		now.UnixMicro():                          precisionUS,
+		now.UnixNano():                           precisionNS,
+		now.Add(-48 * time.Hour).UnixMicro():     precisionUS,
+		now.Add(365 * 24 * time.Hour).UnixNano(): precisionNS,
+	}
+	for value, expected := range cases {
+		got, err := precisionFromMagnitude(value, now)
+		require.NoError(t, err)
+		assert.Equal(t, expected, got, value)
+	}
+	_, err := precisionFromMagnitude(1, now)
+	assert.Error(t, err)
+}
+
+func TestTimeAllocatorIsStrictlyIncreasing(t *testing.T) {
+	clock := &timeAllocator{}
+	previous := int64(0)
+	for i := 0; i < 100; i++ {
+		next, err := clock.next(precisionMS)
+		require.NoError(t, err)
+		assert.Greater(t, next, previous)
+		previous = next
+	}
+	us, err := clock.next(precisionUS)
+	require.NoError(t, err)
+	assert.InDelta(t, time.Now().UnixMicro(), us, float64(time.Second/time.Microsecond))
+}
+
+func TestSchemaCache(t *testing.T) {
+	assert.Nil(t, newSchemaCache(0))
+	var disabled *schemaCache
+	disabled.put("k", 1)
+	_, ok := disabled.get("k")
+	assert.False(t, ok)
+
+	cache := newSchemaCache(20 * time.Millisecond)
+	cache.put("k", 1)
+	value, ok := cache.get("k")
+	require.True(t, ok)
+	assert.Equal(t, 1, value)
+	cache.invalidate("k")
+	_, ok = cache.get("k")
+	assert.False(t, ok)
+
+	cache.put("k", 2)
+	time.Sleep(40 * time.Millisecond)
+	_, ok = cache.get("k")
+	assert.False(t, ok)
+
+	cache.put("k", 3)
+	cache.clear()
+	_, ok = cache.get("k")
+	assert.False(t, ok)
+}
+
 func TestDecodeTableRows(t *testing.T) {
 	response := mustJSONObject(t, `{
 		"column_names": ["time", "count", "value", "note", "active"],
@@ -196,8 +307,10 @@ func TestDecodeTableRows(t *testing.T) {
 	assert.Equal(t, "x", rows[0]["note"])
 	assert.Equal(t, true, rows[0]["active"])
 
-	_, _, err = decodeTableRows(mustJSONObject(t, `{"column_names":["a","a"],"values":[[1,2]]}`))
-	assert.Error(t, err)
+	duplicateColumns, duplicateRows, err := decodeTableRows(mustJSONObject(t, `{"column_names":["a","a"],"values":[[1,2]]}`))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "a#2"}, duplicateColumns)
+	assert.Equal(t, map[string]interface{}{"a": int64(1), "a#2": int64(2)}, duplicateRows[0])
 	_, _, err = decodeTableRows(mustJSONObject(t, `{"column_names":["a"],"data_types":["INT64"],"values":[[1,2]]}`))
 	assert.Error(t, err)
 	_, _, err = decodeTableRows(mustJSONObject(t, `{"column_names":["a"],"data_types":["INT64","INT64"],"values":[[1]]}`))

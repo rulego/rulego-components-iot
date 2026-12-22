@@ -20,7 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -38,18 +38,18 @@ func init() {
 type QueryConfig struct {
 	Model     string `json:"model" label:"Model" desc:"IoTDB data model: table or tree" required:"true"`
 	Server    string `json:"server" label:"Server" desc:"IoTDB REST server URL, format: http://host:port" required:"true" ref:"primary"`
-	Username  string `json:"username" label:"Username" desc:"IoTDB username" required:"true"`
+	Username  string `json:"username" label:"Username" desc:"IoTDB username" required:"true" ref:"shared"`
 	Password  string `json:"password" label:"Password" desc:"IoTDB password" required:"true" ref:"shared"`
 	DB        string `json:"db" label:"DB" desc:"Database name (required for the table model)"`
-	TimeoutMs int    `json:"timeoutMs" label:"Timeout (ms)" desc:"HTTP request timeout in milliseconds"`
-	Query     string `json:"query" label:"Query" desc:"SQL query; supports ${metadata.key} and ${msg.key} scalar substitution" required:"true"`
-	RowLimit  int    `json:"rowLimit" label:"Row Limit" desc:"Maximum rows; 0 uses the server default"`
+	TimeoutMs int    `json:"timeoutMs" label:"Timeout (ms)" desc:"HTTP request timeout in milliseconds" ref:"shared"`
+	Query     string `json:"query" label:"Query" desc:"SQL query; ${metadata.key} and ${msg.path} are rendered as escaped literals, ${str:...} forces a string and ${num:...} a number" required:"true"`
+	RowLimit  int    `json:"rowLimit" label:"Row Limit" desc:"Maximum rows a query may return; larger results fail with error 708. 0 uses the server default"`
 }
 
 // QueryNode executes SQL against Apache IoTDB and writes the unified
 // tsdb.QueryResult to msg.Data.
 type QueryNode struct {
-	base.SharedNode[*http.Client]
+	base.SharedNode[*restClient]
 	Config        QueryConfig
 	driverOptions driverOptions
 }
@@ -80,12 +80,14 @@ func (x *QueryNode) Init(ruleConfig types.Config, configuration types.Configurat
 	}
 	x.driverOptions = driverOptions{
 		model:    x.Config.Model,
-		server:   x.Config.Server,
-		username: x.Config.Username,
-		password: x.Config.Password,
 		rowLimit: x.Config.RowLimit,
 	}
-	return initHTTPClient(&x.SharedNode, ruleConfig, x.Type(), x.Config.Server, x.Config.TimeoutMs, configuration)
+	return initRESTClient(&x.SharedNode, ruleConfig, x.Type(), connectionConfig{
+		server:    x.Config.Server,
+		username:  x.Config.Username,
+		password:  x.Config.Password,
+		timeoutMs: x.Config.TimeoutMs,
+	}, configuration)
 }
 
 func normalizeQueryConfig(config *QueryConfig) error {
@@ -94,23 +96,17 @@ func normalizeQueryConfig(config *QueryConfig) error {
 		return err
 	}
 	config.Model = model
-	server, err := normalizeServerURL(config.Server)
-	if err != nil {
+	connection := connectionConfig{
+		server:    config.Server,
+		username:  config.Username,
+		password:  config.Password,
+		timeoutMs: config.TimeoutMs,
+	}
+	if err := normalizeConnectionConfig(&connection); err != nil {
 		return err
 	}
-	config.Server = server
-	if strings.TrimSpace(config.Username) == "" {
-		return fmt.Errorf("iotdb: username is required")
-	}
-	if config.Password == "" {
-		return fmt.Errorf("iotdb: password is required")
-	}
-	if config.TimeoutMs < 0 {
-		return fmt.Errorf("iotdb: timeoutMs must not be negative")
-	}
-	if config.TimeoutMs == 0 {
-		config.TimeoutMs = defaultTimeoutMs
-	}
+	config.Server = connection.server
+	config.TimeoutMs = connection.timeoutMs
 	if config.RowLimit < 0 {
 		return fmt.Errorf("iotdb: rowLimit must not be negative")
 	}
@@ -167,34 +163,126 @@ func (x *QueryNode) Desc() string {
 	return "Apache IoTDB client for querying time-series data. Supports the table and tree models."
 }
 
+// Placeholder rendering modes. ${str:...} always renders a string literal and
+// ${num:...} requires a numeric value; an unprefixed placeholder renders native
+// numbers and canonical decimal strings as numbers and other strings as
+// string literals.
+const (
+	placeholderAuto   = ""
+	placeholderString = "str"
+	placeholderNumber = "num"
+)
+
+var (
+	autoNumberPattern   = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`)
+	strictNumberPattern = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
+)
+
+// renderQueryTemplate substitutes ${metadata.key} and ${msg.path}
+// placeholders. Placeholders inside a quoted SQL string, double-quoted
+// identifier or backquoted tree node are escaped for that context; outside
+// quotes, values are rendered as escaped literals (see the placeholder modes).
 func renderQueryTemplate(query string, env map[string]interface{}) (string, error) {
 	var builder strings.Builder
+	var quote byte
 	for i := 0; i < len(query); {
-		start := strings.Index(query[i:], "${")
-		if start < 0 {
-			builder.WriteString(query[i:])
-			break
+		c := query[i]
+		if c == '$' && i+1 < len(query) && query[i+1] == '{' {
+			relativeEnd := strings.IndexByte(query[i+2:], '}')
+			if relativeEnd < 0 {
+				return "", fmt.Errorf("iotdb: unterminated query template placeholder")
+			}
+			end := i + 2 + relativeEnd
+			expression := strings.TrimSpace(query[i+2 : end])
+			rendered, err := renderPlaceholder(expression, env, quote)
+			if err != nil {
+				return "", err
+			}
+			builder.WriteString(rendered)
+			i = end + 1
+			continue
 		}
-		start += i
-		builder.WriteString(query[i:start])
-		relativeEnd := strings.IndexByte(query[start+2:], '}')
-		if relativeEnd < 0 {
-			return "", fmt.Errorf("iotdb: unterminated query template placeholder")
+		switch {
+		case quote == 0 && (c == '\'' || c == '"' || c == '`'):
+			quote = c
+		case quote != 0 && c == quote:
+			// A doubled quote is an escaped quote and toggles twice.
+			quote = 0
 		}
-		end := start + 2 + relativeEnd
-		expression := strings.TrimSpace(query[start+2 : end])
-		value, err := resolveTemplateValue(expression, env)
-		if err != nil {
-			return "", err
+		builder.WriteByte(c)
+		i++
+	}
+	return builder.String(), nil
+}
+
+func renderPlaceholder(expression string, env map[string]interface{}, quote byte) (string, error) {
+	mode := placeholderAuto
+	if prefix, rest, ok := strings.Cut(expression, ":"); ok {
+		if typed := strings.TrimSpace(prefix); typed == placeholderString || typed == placeholderNumber {
+			mode = typed
+			expression = strings.TrimSpace(rest)
 		}
-		literal, err := sqlLiteral(value)
+	}
+	value, err := resolveTemplateValue(expression, env)
+	if err != nil {
+		return "", err
+	}
+	if quote != 0 {
+		text, err := placeholderText(value)
 		if err != nil {
 			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
 		}
-		builder.WriteString(literal)
-		i = end + 1
+		if mode == placeholderNumber && !strictNumberPattern.MatchString(text) {
+			return "", fmt.Errorf("iotdb: placeholder %q: %q is not a number", expression, text)
+		}
+		quoteText := string(quote)
+		return strings.ReplaceAll(text, quoteText, quoteText+quoteText), nil
 	}
-	return builder.String(), nil
+	var literal string
+	switch mode {
+	case placeholderString:
+		text, err := placeholderText(value)
+		if err == nil {
+			literal, err = quoteSQLLiteral(text)
+		}
+		if err != nil {
+			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+		}
+	case placeholderNumber:
+		text, err := placeholderText(value)
+		if err != nil {
+			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+		}
+		if _, isBool := value.(bool); isBool || !strictNumberPattern.MatchString(text) {
+			return "", fmt.Errorf("iotdb: placeholder %q: %q is not a number", expression, text)
+		}
+		literal = text
+	default:
+		if text, ok := value.(string); ok && autoNumberPattern.MatchString(text) {
+			literal = text
+			break
+		}
+		literal, err = sqlLiteral(value)
+		if err != nil {
+			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+		}
+	}
+	return literal, nil
+}
+
+// placeholderText returns the unquoted text form of a scalar value.
+func placeholderText(value interface{}) (string, error) {
+	switch v := value.(type) {
+	case string:
+		if strings.IndexByte(v, 0) >= 0 {
+			return "", fmt.Errorf("value must not contain a NUL byte")
+		}
+		return v, nil
+	case bool:
+		return strconv.FormatBool(v), nil
+	default:
+		return sqlLiteral(value)
+	}
 }
 
 func resolveTemplateValue(expression string, env map[string]interface{}) (interface{}, error) {

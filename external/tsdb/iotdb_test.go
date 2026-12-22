@@ -46,6 +46,13 @@ func TestNodeOnMsgIoTDB(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/rest/table/v1/query":
+			body, _ := io.ReadAll(r.Body)
+			var request map[string]interface{}
+			_ = json.Unmarshal(body, &request)
+			if request["sql"] == "SHOW VARIABLES" {
+				_, _ = io.WriteString(w, `{"column_names":["Variable","Value"],"data_types":["TEXT","TEXT"],"values":[["TimestampPrecision","ms"]]}`)
+				return
+			}
 			_, _ = io.WriteString(w, iotdbDescribeResponse)
 		case "/rest/table/v1/insertTablet":
 			body, _ := io.ReadAll(r.Body)

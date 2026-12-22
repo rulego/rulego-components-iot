@@ -20,12 +20,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -40,12 +43,36 @@ const (
 
 const maxResponseBytes = 64 << 20
 
-// restClient is the shared HTTP transport for the Table and Tree REST APIs.
+// restClient is the shared connection resource for the Table and Tree REST
+// APIs. It carries the endpoint, credentials and HTTP transport so that nodes
+// borrowing it through ref:// use the owner's settings, and it caches the
+// server timestamp precision, which is fixed for the lifetime of a cluster.
 type restClient struct {
 	baseURL  string
 	username string
 	password string
 	client   *http.Client
+
+	precisionMu sync.Mutex
+	precision   string
+}
+
+// apiError is an IoTDB status code returned by the REST service.
+type apiError struct {
+	httpStatus int
+	code       int64
+	message    string
+}
+
+func (e *apiError) Error() string {
+	switch {
+	case e.httpStatus != 0 && e.message != "":
+		return fmt.Sprintf("iotdb: HTTP %d, error %d: %s", e.httpStatus, e.code, e.message)
+	case e.httpStatus != 0:
+		return fmt.Sprintf("iotdb: HTTP %d, error %d", e.httpStatus, e.code)
+	default:
+		return fmt.Sprintf("iotdb: error %d: %s", e.code, e.message)
+	}
 }
 
 func normalizeServerURL(raw string) (string, error) {
@@ -139,7 +166,7 @@ func (c *restClient) post(ctx context.Context, path string, payload interface{},
 			return nil, fmt.Errorf("iotdb: response contains an invalid code")
 		}
 		if code != 0 && code != 200 {
-			return nil, fmt.Errorf("iotdb: error %d: %s", code, responseMessage(result))
+			return nil, &apiError{code: code, message: responseMessage(result)}
 		}
 	} else if requireSuccessCode {
 		return nil, fmt.Errorf("iotdb: response is missing a success code")
@@ -151,10 +178,7 @@ func httpStatusError(status int, body []byte) error {
 	if result, err := decodeJSONObject(body); err == nil {
 		if codeValue, ok := result["code"]; ok {
 			if code, valid := jsonInteger(codeValue); valid {
-				if message := responseMessage(result); message != "" {
-					return fmt.Errorf("iotdb: HTTP %d, error %d: %s", status, code, message)
-				}
-				return fmt.Errorf("iotdb: HTTP %d, error %d", status, code)
+				return &apiError{httpStatus: status, code: code, message: responseMessage(result)}
 			}
 		}
 		if message := responseMessage(result); message != "" {
@@ -217,4 +241,125 @@ func jsonInteger(value interface{}) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// serverPrecision returns the server timestamp_precision. It first reads
+// SHOW VARIABLES; accounts without the SYSTEM privilege fall back to the
+// magnitude of now(). Successful results are cached on the shared client.
+func (c *restClient) serverPrecision(ctx context.Context, model string) (string, error) {
+	c.precisionMu.Lock()
+	defer c.precisionMu.Unlock()
+	if c.precision != "" {
+		return c.precision, nil
+	}
+	precision, err := c.precisionFromVariables(ctx, model)
+	if err != nil {
+		var fallbackErr error
+		precision, fallbackErr = c.precisionFromNow(ctx)
+		if fallbackErr != nil {
+			return "", fmt.Errorf("SHOW VARIABLES: %v; now(): %v", err, fallbackErr)
+		}
+	}
+	c.precision = precision
+	return precision, nil
+}
+
+func (c *restClient) precisionFromVariables(ctx context.Context, model string) (string, error) {
+	var (
+		response map[string]interface{}
+		columns  []string
+		rows     []map[string]interface{}
+		err      error
+	)
+	if model == modelTree {
+		response, err = c.post(ctx, pathTreeQuery, map[string]interface{}{"sql": "SHOW VARIABLES"}, false)
+		if err == nil {
+			columns, rows, err = decodeColumnarRows(response)
+		}
+	} else {
+		response, err = c.post(ctx, pathTableQuery, map[string]interface{}{"sql": "SHOW VARIABLES"}, false)
+		if err == nil {
+			columns, rows, err = decodeTableRows(response)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	nameIndex := findColumn(columns, "Variable")
+	valueIndex := findColumn(columns, "Value")
+	if nameIndex < 0 || valueIndex < 0 {
+		return "", fmt.Errorf("response is missing Variable or Value")
+	}
+	for _, row := range rows {
+		name, _ := row[columns[nameIndex]].(string)
+		if !strings.EqualFold(name, "TimestampPrecision") && !strings.EqualFold(name, "timestamp_precision") {
+			continue
+		}
+		value, _ := row[columns[valueIndex]].(string)
+		if strings.TrimSpace(value) == "" {
+			return "", fmt.Errorf("empty TimestampPrecision")
+		}
+		precision, err := normalizeTimestampPrecision(value)
+		if err != nil {
+			return "", fmt.Errorf("unexpected TimestampPrecision %q", value)
+		}
+		return precision, nil
+	}
+	return "", fmt.Errorf("TimestampPrecision is not listed")
+}
+
+// precisionFromNow infers the precision from the magnitude of now(), which
+// does not require the SYSTEM privilege. information_schema.databases is
+// always visible and always contains at least information_schema itself.
+func (c *restClient) precisionFromNow(ctx context.Context) (string, error) {
+	response, err := c.post(ctx, pathTableQuery, map[string]interface{}{
+		"database": "information_schema",
+		"sql":      "SELECT CAST(now() AS INT64) AS now_value FROM information_schema.databases LIMIT 1",
+	}, false)
+	if err != nil {
+		return "", err
+	}
+	columns, rows, err := decodeTableRows(response)
+	if err != nil {
+		return "", err
+	}
+	if len(columns) != 1 || len(rows) != 1 {
+		return "", fmt.Errorf("unexpected now() result shape")
+	}
+	value, ok := rows[0][columns[0]].(int64)
+	if !ok {
+		return "", fmt.Errorf("unexpected now() value %v", rows[0][columns[0]])
+	}
+	return precisionFromMagnitude(value, time.Now())
+}
+
+// precisionFromMagnitude compares a server epoch value with the local clock.
+// Adjacent units differ by a factor of 1000, so the ratio identifies the unit
+// even with a large clock skew between the server and this host.
+func precisionFromMagnitude(value int64, now time.Time) (string, error) {
+	ms := now.UnixMilli()
+	if value <= 0 || ms <= 0 {
+		return "", fmt.Errorf("unexpected now() value %d", value)
+	}
+	ratio := float64(value) / float64(ms)
+	switch {
+	case ratio > 0.03 && ratio < 30:
+		return precisionMS, nil
+	case ratio >= 30 && ratio < 30000:
+		return precisionUS, nil
+	case ratio >= 30000 && ratio < 30000000:
+		return precisionNS, nil
+	default:
+		return "", fmt.Errorf("cannot infer timestamp precision from now() value %d", value)
+	}
+}
+
+// isSchemaError reports whether a write failure may be caused by stale cached
+// schema: IoTDB 5xx schema-engine codes and column category mismatches.
+func isSchemaError(err error) bool {
+	var api *apiError
+	if !errors.As(err, &api) {
+		return false
+	}
+	return (api.code >= 500 && api.code < 600) || api.code == 615
 }

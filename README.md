@@ -35,25 +35,16 @@ IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unifi
 
 ### Apache IoTDB
 
-Apache IoTDB is available through its REST services: the Table model uses `/rest/table/v1/*`, and the Tree model uses `/rest/v2/*`. Enable the REST service (`enable_rest_service=true`, default port `18080`) and pre-create the target database, tables, or time series. For writes, set `timestampPrecision` to the server precision (`ms`, `us`, or `ns`; default `ms`).
+Supports Apache IoTDB 2.0.x through its REST service (`enable_rest_service=true`, default port `18080`): the Table model uses `/rest/table/v1/*` and the Tree model uses `/rest/v2/*`. Use the dedicated nodes `x/iotdbWrite` / `x/iotdbQuery` or the generic nodes with `"driver": "iotdb"`. Create the database, tables or time series before writing.
 
-Both dedicated nodes (`x/iotdbWrite` / `x/iotdbQuery`) and the generic nodes (`x/tsdbWrite` / `x/tsdbQuery` with `driver: "iotdb"`) are supported.
-
-`batchSize` (default `1024`), `timeoutMs` (default `10000`), and `rowLimit` (query only; `0` uses the server default) are optional.
-
-Table model example:
-
-```sql
-CREATE DATABASE IF NOT EXISTS factory;
-USE factory;
-CREATE TABLE IF NOT EXISTS power_meter (
-    time TIMESTAMP TIME,
-    device_id STRING TAG,
-    site STRING TAG,
-    voltage DOUBLE FIELD,
-    electric_current DOUBLE FIELD
-);
-```
+| Option | Description |
+|--------|-------------|
+| `model` | `table` (default) or `tree` |
+| `db` | Database, required for the Table model |
+| `devicePath` | Tree model device path template, e.g. `root.factory.${tags.site}.${tags.device}` |
+| `timestampPrecision` | Leave empty to use the server `timestamp_precision` (read with `SHOW VARIABLES`, or from `now()` for accounts without the SYSTEM privilege); a value that differs from the server is rejected |
+| `batchSize` / `timeoutMs` / `schemaCacheTtlMs` | Rows per request (`1024`), HTTP timeout (`10000`), schema cache TTL (`60000`, negative disables) |
+| `rowLimit` | Query only: maximum rows a query may return; larger results fail with error 708 |
 
 ```json
 {
@@ -65,66 +56,19 @@ CREATE TABLE IF NOT EXISTS power_meter (
     "username": "root",
     "password": "root",
     "db": "factory",
-    "timestampPrecision": "ms",
     "measurement": "power_meter",
-    "tags": [
-      {"key": "device_id", "value": "${metadata.deviceId}"},
-      {"key": "site", "value": "${metadata.site}"}
-    ],
-    "fields": [
-      {"key": "voltage", "source": "voltage"},
-      {"key": "electric_current", "source": "current"}
-    ]
+    "tags": [{"key": "device_id", "value": "${metadata.deviceId}"}],
+    "fields": [{"key": "voltage", "source": "voltage"}]
   }
 }
 ```
 
-```json
-{
-  "type": "x/tsdbQuery",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "table",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "db": "factory",
-    "query": "SELECT time, voltage FROM power_meter WHERE device_id = ${metadata.deviceId} ORDER BY time DESC LIMIT 100"
-  }
-}
-```
-
-Tree model example:
-
-```sql
-CREATE DATABASE root.factory;
-CREATE TIMESERIES root.factory.beijing.meter01.voltage WITH DATATYPE=DOUBLE;
-CREATE TIMESERIES root.factory.beijing.meter01.electric_current WITH DATATYPE=DOUBLE;
-```
-
-```json
-{
-  "type": "x/tsdbWrite",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "tree",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "devicePath": "root.factory.${tags.site}.${tags.device}",
-    "tags": [
-      {"key": "site", "value": "${metadata.site}"},
-      {"key": "device", "value": "${metadata.deviceId}"}
-    ],
-    "fields": [
-      {"key": "voltage", "source": "voltage"},
-      {"key": "electric_current", "source": "current"}
-    ]
-  }
-}
-```
-
-For tree queries, use `x/tsdbQuery` (or `x/iotdbQuery`) with `"model": "tree"` and IoTDB tree SQL, for example `SELECT voltage FROM root.factory.beijing.meter01 ORDER BY time DESC LIMIT 100`. Placeholders such as `${metadata.key}` and `${msg.key}` are rendered as SQL scalar literals and should not be wrapped in quotes manually. Writable field types are `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `TEXT`, and `STRING`.
+- Table model names are case-insensitive: `deviceId` matches the column `deviceid`; two keys that differ only in case are rejected. FIELD types: `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `TEXT`, `STRING`, `TIMESTAMP` (integer in server precision or RFC 3339) and `DATE` (`YYYY-MM-DD`). Existing ATTRIBUTE values are kept.
+- Tree model: tags fill `devicePath` and fields map to measurements of the device; SeriesPoint input (an object with a `fields` object) is written as is.
+- Rows without a timestamp get the current time; several such rows from one node receive strictly increasing times (one server precision unit apart), so window outputs are not overwritten.
+- Table and device schemas are cached per node; an unknown column or a schema error refreshes the schema once.
+- A message may be split into several write requests (by table and field set, by tree device, or by `batchSize`). If a later request fails, earlier requests of the same message remain written and the message goes to Failure.
+- Query placeholders `${metadata.key}` / `${msg.path}` are escaped: outside quotes, numbers and decimal strings such as `2` or `1767225602000` are rendered as numbers and other strings as quoted literals, so `LIMIT ${metadata.n}` and `time >= ${metadata.start}` work. Inside quotes (`'${metadata.id}'`) the value is escaped in place, so queries written for other drivers keep working. Use `${str:metadata.id}` to force a string and `${num:metadata.n}` to require a number. Duplicate result column names are returned as `name#2`, `name#3`.
 
 ## Logic Control Components
 

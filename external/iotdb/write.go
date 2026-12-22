@@ -17,12 +17,14 @@
 package iotdb
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/rulego/rulego"
+	"github.com/rulego/rulego-components-iot/pkg/iot_points"
 	"github.com/rulego/rulego-components-iot/pkg/tsdb"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
@@ -36,6 +38,7 @@ const (
 	defaultTimeoutMs = 10000
 	defaultBatchSize = 1024
 	defaultRowLimit  = 0
+	refPrefix        = "ref://"
 )
 
 func init() {
@@ -46,12 +49,13 @@ func init() {
 type WriteConfig struct {
 	Model              string `json:"model" label:"Model" desc:"IoTDB data model: table or tree" required:"true"`
 	Server             string `json:"server" label:"Server" desc:"IoTDB REST server URL, format: http://host:port" required:"true" ref:"primary"`
-	Username           string `json:"username" label:"Username" desc:"IoTDB username" required:"true"`
+	Username           string `json:"username" label:"Username" desc:"IoTDB username" required:"true" ref:"shared"`
 	Password           string `json:"password" label:"Password" desc:"IoTDB password" required:"true" ref:"shared"`
 	DB                 string `json:"db" label:"DB" desc:"Database name (required for the table model)"`
-	TimestampPrecision string `json:"timestampPrecision" label:"Timestamp Precision" desc:"IoTDB server timestamp precision: ms, us or ns"`
-	TimeoutMs          int    `json:"timeoutMs" label:"Timeout (ms)" desc:"HTTP request timeout in milliseconds"`
+	TimestampPrecision string `json:"timestampPrecision" label:"Timestamp Precision" desc:"Expected server timestamp precision: ms, us or ns. Empty uses the server setting; a different value is rejected"`
+	TimeoutMs          int    `json:"timeoutMs" label:"Timeout (ms)" desc:"HTTP request timeout in milliseconds" ref:"shared"`
 	BatchSize          int    `json:"batchSize" label:"Batch Size" desc:"Maximum rows per write request"`
+	SchemaCacheTtlMs   int    `json:"schemaCacheTtlMs" label:"Schema Cache TTL (ms)" desc:"How long table and device schemas are cached; 0 uses 60000, a negative value disables the cache"`
 	DevicePath         string `json:"devicePath" label:"Device Path" desc:"Tree model device path template, for example root.factory.${tags.site}.${tags.device}"`
 	// Acquisition point array → SeriesPoint optional mapping (after configuring measurement, directly receive x/iotRead output)
 	tsdb.AcquisitionMapping `json:",squash"`
@@ -60,22 +64,23 @@ type WriteConfig struct {
 // WriteNode receives msg.Data (JSON SeriesPoint array, acquisition points or
 // line protocol text) and writes to Apache IoTDB.
 type WriteNode struct {
-	base.SharedNode[*http.Client]
+	base.SharedNode[*restClient]
 	Config         WriteConfig
 	driverOptions  driverOptions
 	deviceTemplate *devicePathTemplate
+	schemas        *schemaCache
+	clock          *timeAllocator
 }
 
 func (x *WriteNode) New() types.Node {
 	return &WriteNode{
 		Config: WriteConfig{
-			Model:              modelTable,
-			Server:             defaultServer,
-			Username:           defaultUsername,
-			Password:           defaultPassword,
-			TimestampPrecision: precisionMS,
-			TimeoutMs:          defaultTimeoutMs,
-			BatchSize:          defaultBatchSize,
+			Model:     modelTable,
+			Server:    defaultServer,
+			Username:  defaultUsername,
+			Password:  defaultPassword,
+			TimeoutMs: defaultTimeoutMs,
+			BatchSize: defaultBatchSize,
 		},
 	}
 }
@@ -98,19 +103,28 @@ func (x *WriteNode) Init(ruleConfig types.Config, configuration types.Configurat
 		}
 		x.deviceTemplate = template
 	}
+	ttl := defaultSchemaCacheTTL
+	if x.Config.SchemaCacheTtlMs > 0 {
+		ttl = time.Duration(x.Config.SchemaCacheTtlMs) * time.Millisecond
+	} else if x.Config.SchemaCacheTtlMs < 0 {
+		ttl = 0
+	}
+	x.schemas = newSchemaCache(ttl)
+	x.clock = &timeAllocator{}
 	x.driverOptions = driverOptions{
 		model:              x.Config.Model,
-		server:             x.Config.Server,
-		username:           x.Config.Username,
-		password:           x.Config.Password,
 		timestampPrecision: x.Config.TimestampPrecision,
 		batchSize:          x.Config.BatchSize,
 		deviceTemplate:     x.deviceTemplate,
+		schemas:            x.schemas,
+		clock:              x.clock,
 	}
-	if err := initHTTPClient(&x.SharedNode, ruleConfig, x.Type(), x.Config.Server, x.Config.TimeoutMs, configuration); err != nil {
-		return err
-	}
-	return nil
+	return initRESTClient(&x.SharedNode, ruleConfig, x.Type(), connectionConfig{
+		server:    x.Config.Server,
+		username:  x.Config.Username,
+		password:  x.Config.Password,
+		timeoutMs: x.Config.TimeoutMs,
+	}, configuration)
 }
 
 func normalizeWriteConfig(config *WriteConfig) error {
@@ -119,27 +133,25 @@ func normalizeWriteConfig(config *WriteConfig) error {
 		return err
 	}
 	config.Model = model
-	server, err := normalizeServerURL(config.Server)
-	if err != nil {
+	connection := connectionConfig{
+		server:    config.Server,
+		username:  config.Username,
+		password:  config.Password,
+		timeoutMs: config.TimeoutMs,
+	}
+	if err := normalizeConnectionConfig(&connection); err != nil {
 		return err
 	}
-	config.Server = server
-	if strings.TrimSpace(config.Username) == "" {
-		return fmt.Errorf("iotdb: username is required")
-	}
-	if config.Password == "" {
-		return fmt.Errorf("iotdb: password is required")
-	}
-	precision, err := normalizeTimestampPrecision(config.TimestampPrecision)
-	if err != nil {
-		return err
-	}
-	config.TimestampPrecision = precision
-	if config.TimeoutMs < 0 {
-		return fmt.Errorf("iotdb: timeoutMs must not be negative")
-	}
-	if config.TimeoutMs == 0 {
-		config.TimeoutMs = defaultTimeoutMs
+	config.Server = connection.server
+	config.TimeoutMs = connection.timeoutMs
+	if strings.TrimSpace(config.TimestampPrecision) != "" {
+		precision, err := normalizeTimestampPrecision(config.TimestampPrecision)
+		if err != nil {
+			return err
+		}
+		config.TimestampPrecision = precision
+	} else {
+		config.TimestampPrecision = ""
 	}
 	if config.BatchSize < 0 {
 		return fmt.Errorf("iotdb: batchSize must not be negative")
@@ -189,33 +201,167 @@ func (x *WriteNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	ctx.TellSuccess(msg)
 }
 
+// mapData applies the acquisition mapping. Flat rows without a timestamp are
+// emitted with timestamp 0 so that the driver assigns each of them a unique
+// write time in the server precision.
 func (x *WriteNode) mapData(data string, env map[string]interface{}) (string, bool) {
-	if x.Config.Model == modelTable {
-		return x.Config.MapData(data, env)
-	}
-	// Tree mapping is activated by devicePath rather than measurement. A
-	// synthetic measurement enables the shared AcquisitionMapping converter;
-	// the resulting measurement is ignored by the tree writer, while the
-	// mapped tags and fields feed the device path and measurements.
 	mapping := x.Config.AcquisitionMapping
-	if mapping.Measurement == "" {
-		mapping.Measurement = modelTree
+	if x.Config.Model == modelTree {
+		// Tree mapping is activated by devicePath rather than measurement.
+		// SeriesPoint input (an object with a "fields" object) is written as
+		// is; other input is mapped with a synthetic measurement, which the
+		// tree writer ignores.
+		if isSeriesPointInput(data) {
+			return data, false
+		}
+		if mapping.Measurement == "" {
+			mapping.Measurement = modelTree
+		}
 	}
-	return mapping.MapData(data, env)
+	if !mapping.Enabled() {
+		return data, false
+	}
+	if isAcquisitionPointArray(data) {
+		return mapping.MapData(data, env)
+	}
+	rows, ok := flatRows(data)
+	if !ok {
+		return mapping.MapData(data, env)
+	}
+	points := make([]tsdb.SeriesPoint, 0, len(rows))
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return data, false
+		}
+		mapped, ok := mapping.MapData(string(encoded), env)
+		if !ok {
+			// Rows without business fields are skipped, as in MapData.
+			continue
+		}
+		var rowPoints []tsdb.SeriesPoint
+		if err := json.Unmarshal([]byte(mapped), &rowPoints); err != nil {
+			return data, false
+		}
+		if !hasNumericTimestamp(row) {
+			for i := range rowPoints {
+				rowPoints[i].Timestamp = 0
+			}
+		}
+		points = append(points, rowPoints...)
+	}
+	if len(points) == 0 {
+		return data, false
+	}
+	encoded, err := json.Marshal(points)
+	if err != nil {
+		return data, false
+	}
+	return string(encoded), true
 }
 
-func initHTTPClient(shared *base.SharedNode[*http.Client], ruleConfig types.Config, nodeType, server string, timeoutMs int, configuration types.Configuration) error {
-	if err := shared.InitWithClose(ruleConfig, nodeType, server, ruleConfig.NodeClientInitNow, func() (*http.Client, error) {
+func isAcquisitionPointArray(data string) bool {
+	var datas []iot_points.Data
+	return json.Unmarshal([]byte(data), &datas) == nil && len(datas) > 0 && datas[0].Name != ""
+}
+
+// flatRows parses a flat map or map array that is not already a SeriesPoint.
+func flatRows(data string) ([]map[string]interface{}, bool) {
+	var rows []map[string]interface{}
+	if err := json.Unmarshal([]byte(data), &rows); err != nil {
+		var row map[string]interface{}
+		if err := json.Unmarshal([]byte(data), &row); err != nil || len(row) == 0 {
+			return nil, false
+		}
+		rows = []map[string]interface{}{row}
+	}
+	if len(rows) == 0 || isSeriesPointRow(rows[0]) {
+		return nil, false
+	}
+	return rows, true
+}
+
+func hasNumericTimestamp(row map[string]interface{}) bool {
+	_, ok := row["timestamp"].(float64)
+	return ok
+}
+
+func isSeriesPointRow(row map[string]interface{}) bool {
+	fields, hasFields := row["fields"]
+	if !hasFields {
+		return false
+	}
+	_, hasMeasurement := row["measurement"]
+	_, fieldsIsObject := fields.(map[string]interface{})
+	return hasMeasurement || fieldsIsObject
+}
+
+// isSeriesPointInput reports whether data is a SeriesPoint object or array.
+func isSeriesPointInput(data string) bool {
+	var rows []map[string]interface{}
+	if err := json.Unmarshal([]byte(data), &rows); err == nil {
+		return len(rows) > 0 && isSeriesPointRow(rows[0])
+	}
+	var row map[string]interface{}
+	if err := json.Unmarshal([]byte(data), &row); err == nil {
+		return isSeriesPointRow(row)
+	}
+	return false
+}
+
+// connectionConfig holds the settings that define a shared REST client.
+type connectionConfig struct {
+	server    string
+	username  string
+	password  string
+	timeoutMs int
+}
+
+func isRefServer(server string) bool {
+	return strings.HasPrefix(strings.TrimSpace(server), refPrefix)
+}
+
+func normalizeConnectionConfig(config *connectionConfig) error {
+	if config.timeoutMs < 0 {
+		return fmt.Errorf("iotdb: timeoutMs must not be negative")
+	}
+	if config.timeoutMs == 0 {
+		config.timeoutMs = defaultTimeoutMs
+	}
+	if isRefServer(config.server) {
+		// The referenced node owns the endpoint and credentials.
+		config.server = strings.TrimSpace(config.server)
+		return nil
+	}
+	server, err := normalizeServerURL(config.server)
+	if err != nil {
+		return err
+	}
+	config.server = server
+	if strings.TrimSpace(config.username) == "" {
+		return fmt.Errorf("iotdb: username is required")
+	}
+	if config.password == "" {
+		return fmt.Errorf("iotdb: password is required")
+	}
+	return nil
+}
+
+// initRESTClient registers the REST client as the shared resource of a node.
+// The endpoint, credentials and timeout live in the shared client, so nodes
+// that borrow it through ref:// use the connection settings of its owner.
+func initRESTClient(shared *base.SharedNode[*restClient], ruleConfig types.Config, nodeType string, config connectionConfig, configuration types.Configuration) error {
+	if err := shared.InitWithClose(ruleConfig, nodeType, config.server, ruleConfig.NodeClientInitNow, func() (*restClient, error) {
 		transport := http.DefaultTransport
 		if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
 			transport = defaultTransport.Clone()
 		}
-		return &http.Client{
-			Timeout:   time.Duration(timeoutMs) * time.Millisecond,
+		return newRESTClient(config.server, config.username, config.password, &http.Client{
+			Timeout:   time.Duration(config.timeoutMs) * time.Millisecond,
 			Transport: transport,
-		}, nil
-	}, func(client *http.Client) error {
-		client.CloseIdleConnections()
+		})
+	}, func(client *restClient) error {
+		client.client.CloseIdleConnections()
 		return nil
 	}); err != nil {
 		return err
@@ -229,6 +375,7 @@ func (x *WriteNode) GetInstance() (interface{}, error) {
 }
 
 func (x *WriteNode) Destroy() {
+	x.schemas.clear()
 	_ = x.SharedNode.Close()
 }
 

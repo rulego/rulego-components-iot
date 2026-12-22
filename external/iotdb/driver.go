@@ -21,38 +21,46 @@ package iotdb
 import (
 	"context"
 	"fmt"
-	"net/http"
 
 	"github.com/rulego/rulego-components-iot/pkg/tsdb"
 )
 
 type driverOptions struct {
-	model              string
-	server             string
-	username           string
-	password           string
+	model string
+	// timestampPrecision is the precision configured by the user. Empty means
+	// the server precision is used; a non-empty value must match the server.
 	timestampPrecision string
 	batchSize          int
 	deviceTemplate     *devicePathTemplate
 	rowLimit           int
+	// schemas is the node-level schema cache; nil disables caching.
+	schemas *schemaCache
+	// clock assigns unique write times to points without a timestamp; nil
+	// uses a per-call allocator.
+	clock *timeAllocator
 }
 
 // driver adapts tsdb.SeriesPoint and SQL queries to the IoTDB REST APIs.
 type driver struct {
 	options driverOptions
 	rest    *restClient
+	// precision is the resolved server precision for the current write.
+	precision string
 }
 
 var _ tsdb.Driver = (*driver)(nil)
 
-func newDriver(options driverOptions, client *http.Client) (*driver, error) {
+func newDriver(options driverOptions, rest *restClient) (*driver, error) {
 	model, err := normalizeModel(options.model)
 	if err != nil {
 		return nil, err
 	}
-	precision, err := normalizeTimestampPrecision(options.timestampPrecision)
-	if err != nil {
-		return nil, err
+	if options.timestampPrecision != "" {
+		precision, err := normalizeTimestampPrecision(options.timestampPrecision)
+		if err != nil {
+			return nil, err
+		}
+		options.timestampPrecision = precision
 	}
 	if options.batchSize < 0 {
 		return nil, fmt.Errorf("iotdb: batchSize must not be negative")
@@ -60,22 +68,41 @@ func newDriver(options driverOptions, client *http.Client) (*driver, error) {
 	if options.rowLimit < 0 {
 		return nil, fmt.Errorf("iotdb: rowLimit must not be negative")
 	}
-	options.model = model
-	options.timestampPrecision = precision
-	if options.batchSize == 0 {
-		options.batchSize = 1024
+	if rest == nil {
+		return nil, fmt.Errorf("iotdb: REST client is not initialized")
 	}
-	rest, err := newRESTClient(options.server, options.username, options.password, client)
-	if err != nil {
-		return nil, err
+	options.model = model
+	if options.batchSize == 0 {
+		options.batchSize = defaultBatchSize
+	}
+	if options.clock == nil {
+		options.clock = &timeAllocator{}
 	}
 	return &driver{options: options, rest: rest}, nil
+}
+
+// resolvePrecision reads the server timestamp precision and checks it against
+// an explicitly configured value.
+func (d *driver) resolvePrecision(ctx context.Context) (string, error) {
+	server, err := d.rest.serverPrecision(ctx, d.options.model)
+	if err != nil {
+		return "", fmt.Errorf("iotdb: read server timestamp_precision: %w", err)
+	}
+	if configured := d.options.timestampPrecision; configured != "" && configured != server {
+		return "", fmt.Errorf("iotdb: timestampPrecision %q does not match the server timestamp_precision %q; remove the setting or set it to %q", configured, server, server)
+	}
+	return server, nil
 }
 
 func (d *driver) WritePoints(ctx context.Context, db string, points []tsdb.SeriesPoint) error {
 	if len(points) == 0 {
 		return nil
 	}
+	precision, err := d.resolvePrecision(ctx)
+	if err != nil {
+		return err
+	}
+	d.precision = precision
 	switch d.options.model {
 	case modelTable:
 		return d.writeTablePoints(ctx, db, points)
@@ -97,7 +124,7 @@ func (d *driver) Query(ctx context.Context, db, sql string) (*tsdb.QueryResult, 
 	}
 }
 
-// Close is a no-op because the HTTP client is owned by the RuleGo node.
+// Close is a no-op because the REST client is owned by the RuleGo node.
 func (d *driver) Close() error {
 	return nil
 }

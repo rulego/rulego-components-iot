@@ -55,9 +55,11 @@ func loadE2EConfig(t *testing.T) e2eConfig {
 	if config.password == "" {
 		config.password = defaultPassword
 	}
-	precision, err := normalizeTimestampPrecision(config.precision)
-	require.NoError(t, err)
-	config.precision = precision
+	if config.precision != "" {
+		precision, err := normalizeTimestampPrecision(config.precision)
+		require.NoError(t, err)
+		config.precision = precision
+	}
 	return config
 }
 
@@ -98,6 +100,7 @@ func TestE2E_IoTDBTable(t *testing.T) {
 		energy_total INT64 FIELD
 	)`, true)
 
+	config.precision = e2eServerPrecision(t, rest, config)
 	baseNs := int64(1767225600000000000)
 	seed, err := convertTimestamp(baseNs, config.precision)
 	require.NoError(t, err)
@@ -113,13 +116,9 @@ func TestE2E_IoTDBTable(t *testing.T) {
 	require.NoError(t, err)
 
 	driver, err := newDriver(driverOptions{
-		model:              modelTable,
-		server:             config.url,
-		username:           config.username,
-		password:           config.password,
-		timestampPrecision: config.precision,
-		batchSize:          1024,
-	}, client)
+		model:     modelTable,
+		batchSize: 1024,
+	}, rest)
 	require.NoError(t, err)
 	err = driver.WritePoints(ctx, db, []tsdb.SeriesPoint{
 		{Measurement: "power_meter", Tags: map[string]string{"device_id": "dev-1", "site": "A"}, Fields: map[string]interface{}{"voltage": 2.5, "note": "first"}, Timestamp: baseNs + int64(time.Second)},
@@ -178,14 +177,10 @@ func TestE2E_IoTDBTree(t *testing.T) {
 	template, err := compileDevicePathTemplate(dbPath + ".${tags.device}")
 	require.NoError(t, err)
 	driver, err := newDriver(driverOptions{
-		model:              modelTree,
-		server:             config.url,
-		username:           config.username,
-		password:           config.password,
-		timestampPrecision: config.precision,
-		batchSize:          1024,
-		deviceTemplate:     template,
-	}, client)
+		model:          modelTree,
+		batchSize:      1024,
+		deviceTemplate: template,
+	}, rest)
 	require.NoError(t, err)
 
 	baseNs := int64(1767225600000000000)
