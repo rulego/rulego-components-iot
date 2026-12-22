@@ -180,6 +180,34 @@ func TestWriteNodeSchemaCache(t *testing.T) {
 	assert.Empty(t, node.(*WriteNode).schemas.entries, "Destroy releases the schema cache")
 }
 
+func TestWriteNodeSchemaCacheRefreshesOnColumnValidationCodes(t *testing.T) {
+	for _, code := range []int{614, 616, 617} {
+		t.Run(fmt.Sprintf("error_%d", code), func(t *testing.T) {
+			mock := &tableMock{
+				failCode: code,
+				schema:   func() string { return camelCaseTable },
+			}
+			server := mock.server(t)
+			defer server.Close()
+			node := newTableWriteNode(t, server.URL, nil)
+
+			// The first message loads and caches the table schema.
+			requireSuccess(t, sendNodeMsg(t, node,
+				`[{"measurement":"powermeter","tags":{"deviceid":"m1"},"fields":{"voltage":1},"timestamp":1767225600000000000}]`, nil))
+			mock.failNext.Store(1)
+
+			// A cached write that fails with a column validation code refreshes
+			// the schema once and retries the same rows.
+			requireSuccess(t, sendNodeMsg(t, node,
+				`[{"measurement":"powermeter","tags":{"deviceid":"m1"},"fields":{"voltage":2},"timestamp":1767225601000000000}]`, nil))
+			assert.Equal(t, int32(2), mock.describe.Load())
+			mock.mu.Lock()
+			assert.Len(t, mock.inserts, 2)
+			mock.mu.Unlock()
+		})
+	}
+}
+
 func TestWriteNodeConcurrentMessagesShareCache(t *testing.T) {
 	mock := &tableMock{schema: func() string { return camelCaseTable }}
 	server := mock.server(t)

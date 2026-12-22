@@ -19,6 +19,7 @@ package iotdb
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -114,4 +115,14 @@ func TestRESTClientPostValidation(t *testing.T) {
 	_, err = client.post(ctx, "/bad-code", map[string]interface{}{}, false)
 	assert.ErrorContains(t, err, "invalid code")
 	assert.False(t, strings.Contains(err.Error(), "secret"))
+}
+
+func TestIsSchemaError(t *testing.T) {
+	for _, code := range []int64{500, 507, 599, 614, 615, 616, 617} {
+		assert.True(t, isSchemaError(&apiError{code: code}), "code %d", code)
+	}
+	for _, code := range []int64{0, 200, 613, 618, 700, 701} {
+		assert.False(t, isSchemaError(&apiError{code: code}), "code %d", code)
+	}
+	assert.False(t, isSchemaError(errors.New("not an IoTDB API error")))
 }

@@ -114,6 +114,11 @@ func TestE2E_IoTDBTimestampPrecision(t *testing.T) {
 	config := loadE2EConfig(t)
 	rest := e2eRest(t, config)
 	precision := e2eServerPrecision(t, rest, config)
+	treeCtx, treeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	treePrecision, err := rest.precisionFromVariables(treeCtx, modelTree)
+	treeCancel()
+	require.NoError(t, err)
+	assert.Equal(t, precision, treePrecision)
 
 	db := fmt.Sprintf("rg_e2e_p_%d", time.Now().UnixNano())
 	e2eExecute(t, rest, pathTableNonQuery, "", "CREATE DATABASE IF NOT EXISTS "+db, true)
@@ -160,7 +165,7 @@ func TestE2E_IoTDBTimestampPrecision(t *testing.T) {
 
 // TestE2E_IoTDBTableBehaviors covers case-insensitive column matching, the
 // schema cache refresh after a column is added, rows without a timestamp,
-// DATE/TIMESTAMP fields, typed query placeholders and duplicate result names.
+// DATE/TIMESTAMP fields, expr query placeholders and duplicate result names.
 func TestE2E_IoTDBTableBehaviors(t *testing.T) {
 	config := loadE2EConfig(t)
 	rest := e2eRest(t, config)
@@ -193,7 +198,7 @@ func TestE2E_IoTDBTableBehaviors(t *testing.T) {
 	requireSuccess(t, sendNodeMsg(t, mapped, `[{"Voltage":1.1},{"Voltage":1.2},{"Voltage":1.3}]`, map[string]string{"dev": "window"}))
 
 	query := e2eQueryNode(t, config, types.Configuration{"model": modelTable, "db": db,
-		"query": "SELECT time, voltage FROM powermeter WHERE deviceid = ${metadata.dev} ORDER BY time LIMIT ${metadata.n}"})
+		"query": "SELECT time, voltage FROM powermeter WHERE deviceid = ${metadata.dev} ORDER BY time LIMIT ${int(metadata.n)}"})
 	window := e2eQueryResult(t, sendNodeMsg(t, query, `{}`, map[string]string{"dev": "window", "n": "5"}))
 	require.Len(t, window.Rows, 3)
 	assert.Equal(t, json.Number("1.1"), window.Rows[0]["voltage"])
@@ -203,7 +208,7 @@ func TestE2E_IoTDBTableBehaviors(t *testing.T) {
 	start, err := convertTimestamp(1767225600000000000, precision)
 	require.NoError(t, err)
 	byTime := e2eQueryNode(t, config, types.Configuration{"model": modelTable, "db": db,
-		"query": "SELECT time, voltage, voltage, readat, day, current FROM powermeter WHERE deviceid = '${metadata.dev}' AND time >= ${metadata.start} ORDER BY time"})
+		"query": "SELECT time, voltage, voltage, readat, day, current FROM powermeter WHERE deviceid = '${metadata.dev}' AND time >= ${int(metadata.start)} ORDER BY time"})
 	rows := e2eQueryResult(t, sendNodeMsg(t, byTime, `{}`, map[string]string{"dev": "m1", "start": fmt.Sprint(start)}))
 	require.Len(t, rows.Rows, 2)
 	assert.Equal(t, []string{"time", "voltage", "voltage#2", "readat", "day", "current"}, rows.Columns)
@@ -213,10 +218,15 @@ func TestE2E_IoTDBTableBehaviors(t *testing.T) {
 	assert.Equal(t, readAt, e2eInt(t, rows.Rows[0]["readat"]))
 	assert.Equal(t, "2026-01-02", rows.Rows[0]["day"])
 	assert.Equal(t, json.Number("5.5"), rows.Rows[1]["current"])
+
+	limited := e2eQueryNode(t, config, types.Configuration{"model": modelTable, "db": db, "rowLimit": 1,
+		"query": "SELECT time, voltage FROM powermeter ORDER BY time"})
+	requireFailure(t, sendNodeMsg(t, limited, `{}`, nil), "error 708")
 }
 
 // TestE2E_IoTDBTreeBehaviors covers SeriesPoint input without a measurement,
-// the device schema cache refresh and rows without a timestamp.
+// the device schema cache refresh, rows without a timestamp, LAST and
+// ALIGN BY DEVICE response shapes and rowLimit.
 func TestE2E_IoTDBTreeBehaviors(t *testing.T) {
 	config := loadE2EConfig(t)
 	rest := e2eRest(t, config)
@@ -243,4 +253,24 @@ func TestE2E_IoTDBTreeBehaviors(t *testing.T) {
 	require.Len(t, result.Rows, 1)
 	assert.Equal(t, int64(3), e2eInt(t, result.Rows[0]["n"]))
 	assert.Equal(t, int64(1), e2eInt(t, result.Rows[0]["c"]))
+
+	last := e2eQueryNode(t, config, types.Configuration{"model": modelTree,
+		"query": "SELECT LAST voltage FROM " + dbPath + ".d1"})
+	lastResult := e2eQueryResult(t, sendNodeMsg(t, last, `{}`, nil))
+	assert.Equal(t, []string{"time", "Timeseries", "Value", "DataType"}, lastResult.Columns)
+	require.Len(t, lastResult.Rows, 1)
+	assert.Equal(t, dbPath+".d1.voltage", lastResult.Rows[0]["Timeseries"])
+	assert.Equal(t, "7.2", lastResult.Rows[0]["Value"])
+	assert.Equal(t, "DOUBLE", lastResult.Rows[0]["DataType"])
+
+	aligned := e2eQueryNode(t, config, types.Configuration{"model": modelTree,
+		"query": "SELECT voltage FROM " + dbPath + ".d1 ALIGN BY DEVICE"})
+	alignedResult := e2eQueryResult(t, sendNodeMsg(t, aligned, `{}`, nil))
+	assert.Equal(t, []string{"time", "Device", "voltage"}, alignedResult.Columns)
+	require.Len(t, alignedResult.Rows, 3)
+	assert.Equal(t, dbPath+".d1", alignedResult.Rows[0]["Device"])
+
+	limited := e2eQueryNode(t, config, types.Configuration{"model": modelTree, "rowLimit": 1,
+		"query": "SELECT voltage FROM " + dbPath + ".d1 ORDER BY time"})
+	requireFailure(t, sendNodeMsg(t, limited, `{}`, nil), "error 708")
 }

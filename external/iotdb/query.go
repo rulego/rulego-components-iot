@@ -20,10 +20,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/expr-lang/expr"
 	"github.com/rulego/rulego"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
@@ -42,7 +42,7 @@ type QueryConfig struct {
 	Password  string `json:"password" label:"Password" desc:"IoTDB password" required:"true" ref:"shared"`
 	DB        string `json:"db" label:"DB" desc:"Database name (required for the table model)"`
 	TimeoutMs int    `json:"timeoutMs" label:"Timeout (ms)" desc:"HTTP request timeout in milliseconds" ref:"shared"`
-	Query     string `json:"query" label:"Query" desc:"SQL query; ${metadata.key} and ${msg.path} are rendered as escaped literals, ${str:...} forces a string and ${num:...} a number" required:"true"`
+	Query     string `json:"query" label:"Query" desc:"SQL query; ${...} uses expr-lang expressions over the RuleGo environment and is rendered as a SQL-safe literal" required:"true"`
 	RowLimit  int    `json:"rowLimit" label:"Row Limit" desc:"Maximum rows a query may return; larger results fail with error 708. 0 uses the server default"`
 }
 
@@ -52,6 +52,7 @@ type QueryNode struct {
 	base.SharedNode[*restClient]
 	Config        QueryConfig
 	driverOptions driverOptions
+	queryHasVar   bool
 }
 
 func (x *QueryNode) New() types.Node {
@@ -82,6 +83,7 @@ func (x *QueryNode) Init(ruleConfig types.Config, configuration types.Configurat
 		model:    x.Config.Model,
 		rowLimit: x.Config.RowLimit,
 	}
+	x.queryHasVar = strings.Contains(x.Config.Query, "${")
 	return initRESTClient(&x.SharedNode, ruleConfig, x.Type(), connectionConfig{
 		server:    x.Config.Server,
 		username:  x.Config.Username,
@@ -125,11 +127,14 @@ func (x *QueryNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		ctx.TellFailure(msg, err)
 		return
 	}
-	env := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
-	sql, err := renderQueryTemplate(x.Config.Query, env)
-	if err != nil {
-		ctx.TellFailure(msg, err)
-		return
+	sql := x.Config.Query
+	if x.queryHasVar {
+		env := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
+		sql, err = renderQueryTemplate(sql, env)
+		if err != nil {
+			ctx.TellFailure(msg, err)
+			return
+		}
 	}
 	driver, err := newDriver(x.driverOptions, client)
 	if err != nil {
@@ -163,25 +168,10 @@ func (x *QueryNode) Desc() string {
 	return "Apache IoTDB client for querying time-series data. Supports the table and tree models."
 }
 
-// Placeholder rendering modes. ${str:...} always renders a string literal and
-// ${num:...} requires a numeric value; an unprefixed placeholder renders native
-// numbers and canonical decimal strings as numbers and other strings as
-// string literals.
-const (
-	placeholderAuto   = ""
-	placeholderString = "str"
-	placeholderNumber = "num"
-)
-
-var (
-	autoNumberPattern   = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`)
-	strictNumberPattern = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
-)
-
-// renderQueryTemplate substitutes ${metadata.key} and ${msg.path}
-// placeholders. Placeholders inside a quoted SQL string, double-quoted
+// renderQueryTemplate substitutes ${...} placeholders using RuleGo's expr-lang
+// environment. Placeholders inside a quoted SQL string, double-quoted
 // identifier or backquoted tree node are escaped for that context; outside
-// quotes, values are rendered as escaped literals (see the placeholder modes).
+// quotes, values are rendered as SQL literals.
 func renderQueryTemplate(query string, env map[string]interface{}) (string, error) {
 	var builder strings.Builder
 	var quote byte
@@ -216,56 +206,25 @@ func renderQueryTemplate(query string, env map[string]interface{}) (string, erro
 }
 
 func renderPlaceholder(expression string, env map[string]interface{}, quote byte) (string, error) {
-	mode := placeholderAuto
-	if prefix, rest, ok := strings.Cut(expression, ":"); ok {
-		if typed := strings.TrimSpace(prefix); typed == placeholderString || typed == placeholderNumber {
-			mode = typed
-			expression = strings.TrimSpace(rest)
-		}
-	}
-	value, err := resolveTemplateValue(expression, env)
+	program, err := expr.Compile(expression, expr.Env(env), expr.AllowUndefinedVariables())
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+	}
+	value, err := expr.Run(program, env)
+	if err != nil {
+		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
 	}
 	if quote != 0 {
 		text, err := placeholderText(value)
 		if err != nil {
 			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
 		}
-		if mode == placeholderNumber && !strictNumberPattern.MatchString(text) {
-			return "", fmt.Errorf("iotdb: placeholder %q: %q is not a number", expression, text)
-		}
 		quoteText := string(quote)
 		return strings.ReplaceAll(text, quoteText, quoteText+quoteText), nil
 	}
-	var literal string
-	switch mode {
-	case placeholderString:
-		text, err := placeholderText(value)
-		if err == nil {
-			literal, err = quoteSQLLiteral(text)
-		}
-		if err != nil {
-			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
-		}
-	case placeholderNumber:
-		text, err := placeholderText(value)
-		if err != nil {
-			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
-		}
-		if _, isBool := value.(bool); isBool || !strictNumberPattern.MatchString(text) {
-			return "", fmt.Errorf("iotdb: placeholder %q: %q is not a number", expression, text)
-		}
-		literal = text
-	default:
-		if text, ok := value.(string); ok && autoNumberPattern.MatchString(text) {
-			literal = text
-			break
-		}
-		literal, err = sqlLiteral(value)
-		if err != nil {
-			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
-		}
+	literal, err := sqlLiteral(value)
+	if err != nil {
+		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
 	}
 	return literal, nil
 }
@@ -283,72 +242,6 @@ func placeholderText(value interface{}) (string, error) {
 	default:
 		return sqlLiteral(value)
 	}
-}
-
-func resolveTemplateValue(expression string, env map[string]interface{}) (interface{}, error) {
-	if strings.HasPrefix(expression, "metadata.") {
-		key := strings.TrimPrefix(expression, "metadata.")
-		if key == "" {
-			return nil, fmt.Errorf("iotdb: metadata placeholder has an empty key")
-		}
-		metadata, ok := env["metadata"]
-		if !ok {
-			return nil, fmt.Errorf("iotdb: metadata placeholder %q has no metadata", expression)
-		}
-		switch values := metadata.(type) {
-		case map[string]string:
-			value, ok := values[key]
-			if !ok {
-				return nil, fmt.Errorf("iotdb: metadata key %q is missing", key)
-			}
-			return value, nil
-		case map[string]interface{}:
-			value, ok := values[key]
-			if !ok || value == nil {
-				return nil, fmt.Errorf("iotdb: metadata key %q is missing", key)
-			}
-			return value, nil
-		default:
-			return nil, fmt.Errorf("iotdb: unsupported metadata container %T", metadata)
-		}
-	}
-	if strings.HasPrefix(expression, "msg.") {
-		path := strings.TrimPrefix(expression, "msg.")
-		if path == "" {
-			return nil, fmt.Errorf("iotdb: msg placeholder has an empty path")
-		}
-		root, ok := env["msg"]
-		if !ok {
-			return nil, fmt.Errorf("iotdb: msg placeholder %q has no message data", expression)
-		}
-		current := root
-		for _, part := range strings.Split(path, ".") {
-			if part == "" {
-				return nil, fmt.Errorf("iotdb: msg path %q contains an empty segment", path)
-			}
-			switch object := current.(type) {
-			case map[string]interface{}:
-				value, ok := object[part]
-				if !ok {
-					return nil, fmt.Errorf("iotdb: msg path %q is missing", path)
-				}
-				current = value
-			case map[string]string:
-				value, ok := object[part]
-				if !ok {
-					return nil, fmt.Errorf("iotdb: msg path %q is missing", path)
-				}
-				current = value
-			default:
-				return nil, fmt.Errorf("iotdb: msg path %q does not exist", path)
-			}
-		}
-		if current == nil {
-			return nil, fmt.Errorf("iotdb: msg path %q is null", path)
-		}
-		return current, nil
-	}
-	return nil, fmt.Errorf("iotdb: unsupported query placeholder %q", expression)
 }
 
 func sqlLiteral(value interface{}) (string, error) {

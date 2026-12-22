@@ -174,8 +174,11 @@ func TestRenderQueryTemplate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, same, rendered)
 
-	_, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${metadata.missing}", env)
-	assert.Error(t, err)
+	rendered, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${metadata.missing}", env)
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT * FROM t WHERE id = ''", rendered,
+		"a missing metadata key follows expr map semantics and renders as an empty string")
+
 	_, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${msg.missing}", env)
 	assert.Error(t, err)
 	_, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${msg.nested}", env)
@@ -202,12 +205,12 @@ func TestRenderQueryTemplateTyping(t *testing.T) {
 		query    string
 		expected string
 	}{
-		{"SELECT * FROM t LIMIT ${metadata.n}", "SELECT * FROM t LIMIT 2"},
-		{"SELECT * FROM t WHERE time >= ${metadata.start}", "SELECT * FROM t WHERE time >= 1767225602000"},
-		{"SELECT * FROM t WHERE v > ${metadata.ratio}", "SELECT * FROM t WHERE v > -0.5"},
+		{"SELECT * FROM t LIMIT ${int(metadata.n)}", "SELECT * FROM t LIMIT 2"},
+		{"SELECT * FROM t WHERE time >= ${int(metadata.start)}", "SELECT * FROM t WHERE time >= 1767225602000"},
+		{"SELECT * FROM t WHERE v > ${float(metadata.ratio)}", "SELECT * FROM t WHERE v > -0.5"},
 		{"SELECT * FROM t WHERE code = ${metadata.code}", "SELECT * FROM t WHERE code = '007'"},
-		{"SELECT * FROM t WHERE id = ${str:metadata.id}", "SELECT * FROM t WHERE id = '123'"},
-		{"SELECT * FROM t WHERE code = ${num:metadata.code}", "SELECT * FROM t WHERE code = 007"},
+		{"SELECT * FROM t WHERE n = ${metadata.n}", "SELECT * FROM t WHERE n = '2'"},
+		{"SELECT * FROM t WHERE id = ${string(metadata.id)}", "SELECT * FROM t WHERE id = '123'"},
 		{"SELECT * FROM t WHERE id = '${metadata.id}'", "SELECT * FROM t WHERE id = '123'"},
 		{"SELECT * FROM t WHERE n = '${metadata.name}'", "SELECT * FROM t WHERE n = 'a''b\"c`d'"},
 		{"SELECT * FROM t WHERE n = 'x-${metadata.name}-y'", "SELECT * FROM t WHERE n = 'x-a''b\"c`d-y'"},
@@ -220,10 +223,41 @@ func TestRenderQueryTemplateTyping(t *testing.T) {
 		require.NoError(t, err, tc.query)
 		assert.Equal(t, tc.expected, rendered, tc.query)
 	}
-	_, err := renderQueryTemplate("SELECT * FROM t LIMIT ${num:metadata.bad}", env)
+	_, err := renderQueryTemplate("SELECT * FROM t LIMIT ${int(metadata.bad)}", env)
 	assert.Error(t, err)
-	_, err = renderQueryTemplate("SELECT * FROM t WHERE v = '${num:metadata.name}'", env)
+	_, err = renderQueryTemplate("SELECT * FROM t WHERE v = ${int(metadata.name)}", env)
 	assert.Error(t, err)
+}
+
+func TestRenderQueryTemplateExprEnvironment(t *testing.T) {
+	env := map[string]interface{}{
+		"metadata": map[string]string{"id": "123", "n": "5"},
+		"msg": map[string]interface{}{
+			"name":   "sensor",
+			"active": true,
+		},
+		"vars":   map[string]interface{}{"limit": 2},
+		"global": map[string]interface{}{"tenant": "acme"},
+		"node1":  map[string]interface{}{"msg": map[string]interface{}{"device": "d1"}},
+	}
+	cases := []struct {
+		query    string
+		expected string
+	}{
+		{"SELECT * FROM t LIMIT ${vars.limit}", "SELECT * FROM t LIMIT 2"},
+		{"SELECT * FROM t WHERE tenant = ${global.tenant}", "SELECT * FROM t WHERE tenant = 'acme'"},
+		{"SELECT * FROM t WHERE device = ${node1.msg.device}", "SELECT * FROM t WHERE device = 'd1'"},
+		{"SELECT * FROM t WHERE name = '${upper(msg.name)}'", "SELECT * FROM t WHERE name = 'SENSOR'"},
+		{"SELECT * FROM t LIMIT ${int(metadata.n)}", "SELECT * FROM t LIMIT 5"},
+		{"SELECT * FROM t WHERE id = ${string(metadata.id)}", "SELECT * FROM t WHERE id = '123'"},
+		{"SELECT * FROM t WHERE flag = ${msg.active}", "SELECT * FROM t WHERE flag = TRUE"},
+		{"SELECT * FROM t WHERE flag = ${!msg.active}", "SELECT * FROM t WHERE flag = FALSE"},
+	}
+	for _, tc := range cases {
+		rendered, err := renderQueryTemplate(tc.query, env)
+		require.NoError(t, err, tc.query)
+		assert.Equal(t, tc.expected, rendered, tc.query)
+	}
 }
 
 func TestUniqueColumnNames(t *testing.T) {
@@ -391,6 +425,46 @@ func TestDecodeTreeQueryResponse(t *testing.T) {
 		"values":[[1]]
 	}`))
 	assert.Error(t, err)
+}
+
+func TestDecodeTreeFastLastAndAlignedResponses(t *testing.T) {
+	fastLast := mustJSONObject(t, `{
+		"expressions": ["Timeseries", "Value", "DataType"],
+		"column_names": null,
+		"data_types": ["TEXT", "TEXT", "TEXT"],
+		"timestamps": [1767225601000],
+		"values": [
+			["root.sg.d1.voltage"],
+			["2.5"],
+			["DOUBLE"]
+		]
+	}`)
+	result, err := decodeTreeQueryResponse(fastLast)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"time", "Timeseries", "Value", "DataType"}, result.Columns)
+	require.Len(t, result.Rows, 1)
+	assert.Equal(t, int64(1767225601000), result.Rows[0]["time"])
+	assert.Equal(t, "root.sg.d1.voltage", result.Rows[0]["Timeseries"])
+	assert.Equal(t, "2.5", result.Rows[0]["Value"])
+	assert.Equal(t, "DOUBLE", result.Rows[0]["DataType"])
+
+	aligned := mustJSONObject(t, `{
+		"expressions": ["Device", "voltage"],
+		"column_names": null,
+		"data_types": ["TEXT", "DOUBLE"],
+		"timestamps": [1767225600000, 1767225601000],
+		"values": [
+			["root.sg.d1", "root.sg.d1"],
+			[1.5, 2.5]
+		]
+	}`)
+	result, err = decodeTreeQueryResponse(aligned)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"time", "Device", "voltage"}, result.Columns)
+	require.Len(t, result.Rows, 2)
+	assert.Equal(t, "root.sg.d1", result.Rows[0]["Device"])
+	assert.Equal(t, 1.5, result.Rows[0]["voltage"])
+	assert.Equal(t, 2.5, result.Rows[1]["voltage"])
 }
 
 func TestSQLHelpers(t *testing.T) {

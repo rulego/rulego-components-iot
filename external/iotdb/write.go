@@ -164,10 +164,6 @@ func normalizeWriteConfig(config *WriteConfig) error {
 		if strings.TrimSpace(config.DB) == "" {
 			return fmt.Errorf("iotdb: db is required for the table model")
 		}
-	case modelTree:
-		if _, err := compileDevicePathTemplate(config.DevicePath); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -228,6 +224,17 @@ func (x *WriteNode) mapData(data string, env map[string]interface{}) (string, bo
 	if !ok {
 		return mapping.MapData(data, env)
 	}
+	if batch, ok := batchFlatRows(rows, mapping); ok {
+		encoded, err := json.Marshal(batch)
+		if err != nil {
+			return data, false
+		}
+		mapped, ok := mapping.MapData(string(encoded), env)
+		if !ok {
+			return data, false
+		}
+		return mapped, true
+	}
 	points := make([]tsdb.SeriesPoint, 0, len(rows))
 	for _, row := range rows {
 		encoded, err := json.Marshal(row)
@@ -258,6 +265,40 @@ func (x *WriteNode) mapData(data string, env map[string]interface{}) (string, bo
 		return data, false
 	}
 	return string(encoded), true
+}
+
+// batchFlatRows sets a zero timestamp on flat rows that have none so one
+// MapData call can process the whole batch. Rows with a non-numeric timestamp,
+// SeriesPoint-format rows, or field mappings that explicitly refer to the
+// reserved timestamp key use the per-row fallback to preserve MapData behavior.
+func batchFlatRows(rows []map[string]interface{}, mapping tsdb.AcquisitionMapping) ([]map[string]interface{}, bool) {
+	for _, field := range mapping.Fields {
+		if field.Key == "timestamp" || field.Source == "timestamp" {
+			return nil, false
+		}
+	}
+	normalized := make([]map[string]interface{}, len(rows))
+	for i, row := range rows {
+		if _, hasMeasurement := row["measurement"]; hasMeasurement {
+			if _, hasFields := row["fields"]; hasFields {
+				return nil, false
+			}
+		}
+		if value, ok := row["timestamp"]; ok {
+			if _, numeric := value.(float64); !numeric {
+				return nil, false
+			}
+			normalized[i] = row
+			continue
+		}
+		clone := make(map[string]interface{}, len(row)+1)
+		for key, value := range row {
+			clone[key] = value
+		}
+		clone["timestamp"] = float64(0)
+		normalized[i] = clone
+	}
+	return normalized, true
 }
 
 func isAcquisitionPointArray(data string) bool {

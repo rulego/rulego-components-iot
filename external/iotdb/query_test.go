@@ -65,6 +65,7 @@ func TestQueryNodeTable(t *testing.T) {
 	}, registry)
 	require.NoError(t, err)
 	defer node.Destroy()
+	assert.True(t, node.(*QueryNode).queryHasVar)
 
 	result := sendNodeMsg(t, node, `{"limit":10}`, map[string]string{"id": "dev-1"})
 	requireSuccess(t, result)
@@ -158,6 +159,7 @@ func TestQueryNodeFailure(t *testing.T) {
 	}, registry)
 	require.NoError(t, err)
 	defer node.Destroy()
+	assert.False(t, node.(*QueryNode).queryHasVar)
 
 	result := sendNodeMsg(t, node, `{}`, nil)
 	requireFailure(t, result, "bad query")

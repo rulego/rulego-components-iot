@@ -354,10 +354,12 @@ func (d *driver) writeTreeOnce(ctx context.Context, points []tsdb.SeriesPoint, t
 		sort.Strings(fieldNames)
 
 		timestamp := times[i]
+		// Tree series are keyed by (device, measurement, time); different
+		// measurements of the same device at the same time are allowed.
 		for _, name := range fieldNames {
 			key := encodeKeyParts(quotedPath, name, strconv.FormatInt(timestamp, 10))
 			if _, duplicate := seenKeys[key]; duplicate {
-				return fmt.Errorf("iotdb: duplicate primary key for device %q measurement %q at timestamp %d", strings.Join(components, "."), name, timestamp)
+				return fmt.Errorf("iotdb: duplicate primary key for device %q measurement %q at timestamp %d after conversion to %s precision", strings.Join(components, "."), name, timestamp, d.precision)
 			}
 			seenKeys[key] = struct{}{}
 		}

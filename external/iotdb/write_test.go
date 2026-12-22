@@ -17,12 +17,15 @@
 package iotdb
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/rulego/rulego-components-iot/pkg/tsdb"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/test"
 	"github.com/stretchr/testify/assert"
@@ -212,6 +215,89 @@ func TestWriteNodeTreeAcquisitionMapping(t *testing.T) {
 	}
 }
 
+func TestWriteNodeTreePrimaryKeyRules(t *testing.T) {
+	devicesResponse := mustJSONObject(t, `{
+		"expressions": null,
+		"column_names": ["Device", "IsAligned"],
+		"data_types": null,
+		"values": [["root.factory.dev1"], ["false"]]
+	}`)
+	seriesResponse := mustJSONObject(t, `{
+		"expressions": null,
+		"column_names": ["Timeseries", "DataType"],
+		"data_types": null,
+		"values": [
+			["root.factory.dev1.voltage", "root.factory.dev1.note"],
+			["DOUBLE", "TEXT"]
+		]
+	}`)
+	var mu sync.Mutex
+	var inserts []map[string]interface{}
+	server := httptest.NewServer(withPrecision(precisionMS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pathTreeQuery:
+			request, err := readRequestObject(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sql, _ := request["sql"].(string)
+			switch {
+			case strings.HasPrefix(sql, "SHOW DEVICES "):
+				writeJSON(w, http.StatusOK, devicesResponse)
+			case strings.HasPrefix(sql, "SHOW TIMESERIES "):
+				writeJSON(w, http.StatusOK, seriesResponse)
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]interface{}{"code": 700, "message": "unexpected query"})
+			}
+		case pathTreeInsertTablet:
+			request, err := readRequestObject(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			inserts = append(inserts, request)
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "message": "SUCCESS_STATUS"})
+		default:
+			http.NotFound(w, r)
+		}
+	})))
+	defer server.Close()
+
+	registry := &types.SafeComponentSlice{}
+	registry.Add(&WriteNode{})
+	node, err := test.CreateAndInitNode("x/iotdbWrite", types.Configuration{
+		"model":      modelTree,
+		"server":     server.URL,
+		"username":   "root",
+		"password":   "root",
+		"devicePath": "root.factory.${tags.device}",
+	}, registry)
+	require.NoError(t, err)
+	defer node.Destroy()
+
+	// Different measurements of the same device share a timestamp and are
+	// written as separate tablets.
+	requireSuccess(t, sendNodeMsg(t, node, `[
+		{"tags":{"device":"dev1"},"fields":{"voltage":1.5},"timestamp":1767225600000000000},
+		{"tags":{"device":"dev1"},"fields":{"note":"ok"},"timestamp":1767225600000000000}
+	]`, nil))
+	mu.Lock()
+	assert.Len(t, inserts, 2)
+	mu.Unlock()
+
+	// The same device, measurement and timestamp is a duplicate primary key.
+	requireFailure(t, sendNodeMsg(t, node, `[
+		{"tags":{"device":"dev1"},"fields":{"voltage":1.5},"timestamp":1767225600000000000},
+		{"tags":{"device":"dev1"},"fields":{"voltage":2.5},"timestamp":1767225600000000000}
+	]`, nil), "after conversion to ms precision")
+	mu.Lock()
+	assert.Len(t, inserts, 2)
+	mu.Unlock()
+}
+
 func TestWriteNodeTableValidationErrors(t *testing.T) {
 	schema := mustJSONObject(t, describeTestTable)
 	inserted := make(chan struct{}, 1)
@@ -266,6 +352,14 @@ func TestWriteNodeTableValidationErrors(t *testing.T) {
 			data: `[
 				{"measurement":"power_meter","tags":{"device_id":"d1","site":"A"},"fields":{"voltage":1.0},"timestamp":1000000},
 				{"measurement":"power_meter","tags":{"device_id":"d1","site":"A"},"fields":{"voltage":2.0},"timestamp":1500000}
+			]`,
+			contains: "after conversion to ms precision",
+		},
+		{
+			name: "duplicate primary key with disjoint fields",
+			data: `[
+				{"measurement":"power_meter","tags":{"device_id":"d1","site":"A"},"fields":{"voltage":1.0},"timestamp":1767225600000000000},
+				{"measurement":"power_meter","tags":{"device_id":"d1","site":"A"},"fields":{"note":"second"},"timestamp":1767225600000000000}
 			]`,
 			contains: "duplicate primary key",
 		},
@@ -330,4 +424,77 @@ func TestWriteNodeInitValidation(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestWriteNodeMapFlatRowsBatch(t *testing.T) {
+	node := &WriteNode{Config: WriteConfig{
+		Model: modelTable,
+		AcquisitionMapping: tsdb.AcquisitionMapping{
+			Measurement: "m",
+			Tags:        []tsdb.TagPair{{Key: "site", Value: "${metadata.site}"}},
+		},
+	}}
+	env := map[string]interface{}{"metadata": map[string]string{"site": "A"}}
+	mapped, ok := node.mapData(`[
+		{"voltage":1.1},
+		{"voltage":2.2,"timestamp":1767225600000000000},
+		{"voltage":3.3}
+	]`, env)
+	require.True(t, ok)
+
+	var points []tsdb.SeriesPoint
+	require.NoError(t, json.Unmarshal([]byte(mapped), &points))
+	require.Len(t, points, 3)
+	assert.Zero(t, points[0].Timestamp)
+	assert.Equal(t, int64(1767225600000000000), points[1].Timestamp)
+	assert.Zero(t, points[2].Timestamp)
+	assert.Equal(t, "m", points[0].Measurement)
+	assert.Equal(t, map[string]string{"site": "A"}, points[0].Tags)
+	assert.Equal(t, 1.1, points[0].Fields["voltage"])
+	assert.NotContains(t, points[1].Fields, "timestamp")
+}
+
+func TestWriteNodeMapFlatRowsFallbacks(t *testing.T) {
+	t.Run("timestamp field mapping", func(t *testing.T) {
+		node := &WriteNode{Config: WriteConfig{
+			Model: modelTable,
+			AcquisitionMapping: tsdb.AcquisitionMapping{
+				Measurement: "m",
+				Fields:      []tsdb.FieldPair{{Key: "ts", Source: "timestamp"}},
+			},
+		}}
+		mapped, ok := node.mapData(`[{"voltage":1.1}]`, nil)
+		assert.False(t, ok)
+		assert.Equal(t, `[{"voltage":1.1}]`, mapped)
+	})
+
+	t.Run("non-numeric timestamp", func(t *testing.T) {
+		node := &WriteNode{Config: WriteConfig{
+			Model:              modelTable,
+			AcquisitionMapping: tsdb.AcquisitionMapping{Measurement: "m"},
+		}}
+		mapped, ok := node.mapData(`[{"voltage":1.1,"timestamp":"not-a-number"}]`, nil)
+		require.True(t, ok)
+		var points []tsdb.SeriesPoint
+		require.NoError(t, json.Unmarshal([]byte(mapped), &points))
+		require.Len(t, points, 1)
+		assert.Zero(t, points[0].Timestamp)
+		assert.Equal(t, "not-a-number", points[0].Fields["timestamp"])
+	})
+
+	t.Run("mixed SeriesPoint row", func(t *testing.T) {
+		node := &WriteNode{Config: WriteConfig{
+			Model:              modelTable,
+			AcquisitionMapping: tsdb.AcquisitionMapping{Measurement: "m"},
+		}}
+		mapped, ok := node.mapData(`[
+			{"voltage":1.1},
+			{"measurement":"other","fields":{"voltage":2.2}}
+		]`, nil)
+		require.True(t, ok)
+		var points []tsdb.SeriesPoint
+		require.NoError(t, json.Unmarshal([]byte(mapped), &points))
+		require.Len(t, points, 1)
+		assert.Equal(t, 1.1, points[0].Fields["voltage"])
+	})
 }

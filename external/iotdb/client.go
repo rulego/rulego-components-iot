@@ -355,11 +355,15 @@ func precisionFromMagnitude(value int64, now time.Time) (string, error) {
 }
 
 // isSchemaError reports whether a write failure may be caused by stale cached
-// schema: IoTDB 5xx schema-engine codes and column category mismatches.
+// schema: IoTDB 5xx schema-engine codes and 614/615/616/617 validation codes.
 func isSchemaError(err error) bool {
 	var api *apiError
 	if !errors.As(err, &api) {
 		return false
 	}
-	return (api.code >= 500 && api.code < 600) || api.code == 615
+	return (api.code >= 500 && api.code < 600) ||
+		api.code == 614 ||
+		api.code == 615 ||
+		api.code == 616 ||
+		api.code == 617
 }

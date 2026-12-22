@@ -240,8 +240,10 @@ func (d *driver) writeTableOnce(ctx context.Context, db string, points []tsdb.Se
 		keyParts = append(keyParts, schema.tagNames...)
 		keyParts = append(keyParts, tagValues...)
 		primaryKey := encodeKeyParts(keyParts...)
+		// Table rows are keyed by (time, tags). Reject duplicates instead of
+		// silently merging rows that may carry different field sets.
 		if _, duplicate := seenKeys[primaryKey]; duplicate {
-			return fmt.Errorf("iotdb: duplicate primary key for table %q at timestamp %d", table, timestamp)
+			return fmt.Errorf("iotdb: duplicate primary key for table %q at timestamp %d after conversion to %s precision", table, timestamp, d.precision)
 		}
 		seenKeys[primaryKey] = struct{}{}
 
