@@ -23,10 +23,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/expr-lang/expr"
 	"github.com/rulego/rulego"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
+	"github.com/rulego/rulego/utils/el"
 	"github.com/rulego/rulego/utils/maps"
 )
 
@@ -52,6 +52,7 @@ type QueryNode struct {
 	base.SharedNode[*restClient]
 	Config        QueryConfig
 	driverOptions driverOptions
+	queryTemplate *queryTemplate
 	queryHasVar   bool
 }
 
@@ -83,7 +84,12 @@ func (x *QueryNode) Init(ruleConfig types.Config, configuration types.Configurat
 		model:    x.Config.Model,
 		rowLimit: x.Config.RowLimit,
 	}
-	x.queryHasVar = strings.Contains(x.Config.Query, "${")
+	queryTemplate, err := compileQueryTemplate(x.Config.Query)
+	if err != nil {
+		return err
+	}
+	x.queryTemplate = queryTemplate
+	x.queryHasVar = queryTemplate.hasVar()
 	return initRESTClient(&x.SharedNode, ruleConfig, x.Type(), connectionConfig{
 		server:    x.Config.Server,
 		username:  x.Config.Username,
@@ -130,7 +136,7 @@ func (x *QueryNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	sql := x.Config.Query
 	if x.queryHasVar {
 		env := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
-		sql, err = renderQueryTemplate(sql, env)
+		sql, err = x.queryTemplate.render(env)
 		if err != nil {
 			ctx.TellFailure(msg, err)
 			return
@@ -168,27 +174,52 @@ func (x *QueryNode) Desc() string {
 	return "Apache IoTDB client for querying time-series data. Supports the table and tree models."
 }
 
-// renderQueryTemplate substitutes ${...} placeholders using RuleGo's expr-lang
-// environment. Placeholders inside a quoted SQL string, double-quoted
-// identifier or backquoted tree node are escaped for that context; outside
-// quotes, values are rendered as SQL literals.
-func renderQueryTemplate(query string, env map[string]interface{}) (string, error) {
-	var builder strings.Builder
+// queryTemplate is a SQL query split into literal text and ${...}
+// placeholders. Each placeholder is compiled once at Init with RuleGo's
+// utils/el expression engine and remembers the SQL quote context it appears in.
+type queryTemplate struct {
+	segments []querySegment
+}
+
+type querySegment struct {
+	text       string
+	expression string
+	program    *el.ExprTemplate
+	quote      byte
+}
+
+// compileQueryTemplate parses ${...} placeholders. Placeholders inside a quoted
+// SQL string, double-quoted identifier or backquoted tree node are escaped for
+// that context at render time; outside quotes, values are rendered as SQL
+// literals.
+func compileQueryTemplate(query string) (*queryTemplate, error) {
+	tmpl := &queryTemplate{}
+	var text strings.Builder
 	var quote byte
 	for i := 0; i < len(query); {
 		c := query[i]
 		if c == '$' && i+1 < len(query) && query[i+1] == '{' {
-			relativeEnd := strings.IndexByte(query[i+2:], '}')
-			if relativeEnd < 0 {
-				return "", fmt.Errorf("iotdb: unterminated query template placeholder")
-			}
-			end := i + 2 + relativeEnd
-			expression := strings.TrimSpace(query[i+2 : end])
-			rendered, err := renderPlaceholder(expression, env, quote)
+			end, err := placeholderEnd(query, i+2)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
-			builder.WriteString(rendered)
+			expression := strings.TrimSpace(query[i+2 : end])
+			if expression == "" {
+				return nil, fmt.Errorf("iotdb: empty query template placeholder")
+			}
+			program, err := el.NewExprTemplate(expression)
+			if err != nil {
+				return nil, fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+			}
+			if text.Len() > 0 {
+				tmpl.segments = append(tmpl.segments, querySegment{text: text.String()})
+				text.Reset()
+			}
+			tmpl.segments = append(tmpl.segments, querySegment{
+				expression: expression,
+				program:    program,
+				quote:      quote,
+			})
 			i = end + 1
 			continue
 		}
@@ -199,34 +230,146 @@ func renderQueryTemplate(query string, env map[string]interface{}) (string, erro
 			// A doubled quote is an escaped quote and toggles twice.
 			quote = 0
 		}
-		builder.WriteByte(c)
+		text.WriteByte(c)
 		i++
+	}
+	if text.Len() > 0 {
+		tmpl.segments = append(tmpl.segments, querySegment{text: text.String()})
+	}
+	return tmpl, nil
+}
+
+// placeholderEnd returns the index of the '}' that closes a placeholder whose
+// expression starts at start. Braces inside expression string literals or
+// nested map literals do not close the placeholder.
+func placeholderEnd(query string, start int) (int, error) {
+	var quote byte
+	depth := 0
+	for i := start; i < len(query); i++ {
+		c := query[i]
+		if quote != 0 {
+			switch {
+			case c == '\\' && quote != '`':
+				i++
+			case c == quote:
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '{':
+			depth++
+		case '}':
+			if depth == 0 {
+				return i, nil
+			}
+			depth--
+		}
+	}
+	return 0, fmt.Errorf("iotdb: unterminated query template placeholder")
+}
+
+func (t *queryTemplate) hasVar() bool {
+	for _, segment := range t.segments {
+		if segment.program != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *queryTemplate) render(env map[string]interface{}) (string, error) {
+	env = strictQueryEnv(env)
+	var builder strings.Builder
+	for _, segment := range t.segments {
+		if segment.program == nil {
+			builder.WriteString(segment.text)
+			continue
+		}
+		value, err := segment.program.Execute(env)
+		if err != nil {
+			return "", fmt.Errorf("iotdb: placeholder %q: %w", segment.expression, err)
+		}
+		rendered, err := renderPlaceholderValue(value, segment.quote)
+		if err != nil {
+			return "", fmt.Errorf("iotdb: placeholder %q: %w", segment.expression, err)
+		}
+		builder.WriteString(rendered)
 	}
 	return builder.String(), nil
 }
 
-func renderPlaceholder(expression string, env map[string]interface{}, quote byte) (string, error) {
-	program, err := expr.Compile(expression, expr.Env(env), expr.AllowUndefinedVariables())
+// renderQueryTemplate compiles and renders query in one step.
+func renderQueryTemplate(query string, env map[string]interface{}) (string, error) {
+	tmpl, err := compileQueryTemplate(query)
 	if err != nil {
-		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+		return "", err
 	}
-	value, err := expr.Run(program, env)
-	if err != nil {
-		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+	return tmpl.render(env)
+}
+
+// strictQueryEnv widens map[string]string values (metadata, vars, global and
+// upstream node metadata) to map[string]interface{} so that a missing key
+// evaluates to nil and fails rendering instead of silently becoming an empty
+// string literal.
+func strictQueryEnv(env map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(env))
+	for key, value := range env {
+		switch v := value.(type) {
+		case map[string]string:
+			out[key] = widenStringMap(v)
+		case map[string]interface{}:
+			out[key] = widenNestedStringMaps(v)
+		default:
+			out[key] = value
+		}
 	}
+	return out
+}
+
+func widenStringMap(m map[string]string) map[string]interface{} {
+	out := make(map[string]interface{}, len(m))
+	for key, value := range m {
+		out[key] = value
+	}
+	return out
+}
+
+// widenNestedStringMaps widens direct map[string]string children, copying the
+// outer map only when one is present.
+func widenNestedStringMaps(m map[string]interface{}) map[string]interface{} {
+	var out map[string]interface{}
+	for key, value := range m {
+		inner, ok := value.(map[string]string)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]interface{}, len(m))
+			for k, v := range m {
+				out[k] = v
+			}
+		}
+		out[key] = widenStringMap(inner)
+	}
+	if out == nil {
+		return m
+	}
+	return out
+}
+
+func renderPlaceholderValue(value interface{}, quote byte) (string, error) {
 	if quote != 0 {
 		text, err := placeholderText(value)
 		if err != nil {
-			return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
+			return "", err
 		}
 		quoteText := string(quote)
 		return strings.ReplaceAll(text, quoteText, quoteText+quoteText), nil
 	}
-	literal, err := sqlLiteral(value)
-	if err != nil {
-		return "", fmt.Errorf("iotdb: placeholder %q: %w", expression, err)
-	}
-	return literal, nil
+	return sqlLiteral(value)
 }
 
 // placeholderText returns the unquoted text form of a scalar value.

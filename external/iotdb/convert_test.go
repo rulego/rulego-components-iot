@@ -174,10 +174,9 @@ func TestRenderQueryTemplate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, same, rendered)
 
-	rendered, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${metadata.missing}", env)
-	require.NoError(t, err)
-	assert.Equal(t, "SELECT * FROM t WHERE id = ''", rendered,
-		"a missing metadata key follows expr map semantics and renders as an empty string")
+	_, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${metadata.missing}", env)
+	assert.ErrorContains(t, err, "not a scalar",
+		"a missing metadata key must fail instead of rendering as an empty string")
 
 	_, err = renderQueryTemplate("SELECT * FROM t WHERE id = ${msg.missing}", env)
 	assert.Error(t, err)
@@ -257,6 +256,56 @@ func TestRenderQueryTemplateExprEnvironment(t *testing.T) {
 		rendered, err := renderQueryTemplate(tc.query, env)
 		require.NoError(t, err, tc.query)
 		assert.Equal(t, tc.expected, rendered, tc.query)
+	}
+}
+
+func TestRenderQueryTemplateMissingKeysFail(t *testing.T) {
+	env := map[string]interface{}{
+		"metadata": map[string]string{"deviceId": "d1"},
+		"vars":     map[string]string{"site": "A"},
+		"global":   map[string]string{"tenant": "acme"},
+		"node1":    map[string]interface{}{"metadata": map[string]string{"id": "n1"}},
+	}
+	rendered, err := renderQueryTemplate(
+		"SELECT * FROM t WHERE d = ${metadata.deviceId} AND s = ${vars.site} AND t = '${global.tenant}' AND n = ${node1.metadata.id}", env)
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT * FROM t WHERE d = 'd1' AND s = 'A' AND t = 'acme' AND n = 'n1'", rendered)
+
+	for _, query := range []string{
+		"SELECT * FROM t WHERE d = ${metadata.devcieId}",
+		"SELECT * FROM t WHERE d = '${metadata.devcieId}'",
+		"SELECT * FROM t WHERE s = ${vars.missing}",
+		"SELECT * FROM t WHERE t = ${global.missing}",
+		"SELECT * FROM t WHERE n = ${node1.metadata.missing}",
+	} {
+		_, err := renderQueryTemplate(query, env)
+		assert.ErrorContains(t, err, "not a scalar", query)
+	}
+	// The caller's environment is not modified.
+	_, ok := env["metadata"].(map[string]string)
+	assert.True(t, ok)
+}
+
+func TestCompileQueryTemplate(t *testing.T) {
+	tmpl, err := compileQueryTemplate("SELECT * FROM t")
+	require.NoError(t, err)
+	assert.False(t, tmpl.hasVar())
+
+	tmpl, err = compileQueryTemplate(`SELECT * FROM t WHERE n = ${"a}b" + msg.s} AND m = ${{"k": "v"}.k}`)
+	require.NoError(t, err)
+	assert.True(t, tmpl.hasVar())
+	rendered, err := tmpl.render(map[string]interface{}{"msg": map[string]interface{}{"s": "c"}})
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT * FROM t WHERE n = 'a}bc' AND m = 'v'", rendered)
+
+	for _, invalid := range []string{
+		"SELECT * FROM t WHERE id = ${msg",
+		"SELECT * FROM t WHERE id = ${}",
+		"SELECT * FROM t WHERE id = ${msg.a +}",
+		`SELECT * FROM t WHERE id = ${"unterminated}`,
+	} {
+		_, err := compileQueryTemplate(invalid)
+		assert.Error(t, err, invalid)
 	}
 }
 
