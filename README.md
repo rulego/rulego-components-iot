@@ -33,45 +33,6 @@ IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unifi
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | Write-only |
 
-### Apache IoTDB
-
-Supports Apache IoTDB 2.0.x through its REST service (`enable_rest_service=true`, default port `18080`): the Table model uses `/rest/table/v1/*` and the Tree model uses `/rest/v2/*`. Use the dedicated nodes `x/iotdbWrite` / `x/iotdbQuery` or the generic nodes with `"driver": "iotdb"`. Create the database, tables or time series before writing.
-
-| Option | Description |
-|--------|-------------|
-| `model` | `table` (default) or `tree` |
-| `db` | Database, required for the Table model |
-| `devicePath` | Tree model device path template, e.g. `root.factory.${tags.site}.${tags.device}` |
-| `timestampPrecision` | Leave empty to use the server `timestamp_precision` (read with `SHOW VARIABLES`, or from `now()` for accounts without the SYSTEM privilege); a value that differs from the server is rejected |
-| `batchSize` / `timeoutMs` / `schemaCacheTtlMs` | Rows per request (`1024`), HTTP timeout (`10000`), schema cache TTL (`60000`, negative disables) |
-| `rowLimit` | Query only: maximum rows a query may return; larger results fail with error 708 |
-
-```json
-{
-  "type": "x/tsdbWrite",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "table",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "db": "factory",
-    "measurement": "power_meter",
-    "tags": [{"key": "device_id", "value": "${metadata.deviceId}"}],
-    "fields": [{"key": "voltage", "source": "voltage"}]
-  }
-}
-```
-
-- Table model names are case-insensitive: `deviceId` matches the column `deviceid`; two keys that differ only in case are rejected. FIELD types: `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `TEXT`, `STRING`, `TIMESTAMP` (integer in server precision or RFC 3339) and `DATE` (`YYYY-MM-DD`). Existing ATTRIBUTE values are kept.
-- Tree model: tags fill `devicePath` and fields map to measurements of the device; SeriesPoint input (an object with a `fields` object) is written as is.
-- Rows without a timestamp get the current time; several such rows from one node receive strictly increasing times (one server precision unit apart), so window outputs are not overwritten.
-- Table and device schemas are cached per node; an unknown column or a schema error refreshes the schema once.
-- A message may be split into several write requests (by table and field set, by tree device, or by `batchSize`). If a later request fails, earlier requests of the same message remain written and the message goes to Failure.
-- Rows in one message are checked for duplicate primary keys after timestamps are converted to the server precision: table = database + table + timestamp + tags; tree = device + measurement + timestamp. Duplicates fail the message instead of overwriting; for the table model this includes rows with the same time and tags but different field sets. If two distinct nanosecond timestamps collapse to the same value after conversion, the duplicate error names the precision used.
-- Query placeholders are compiled once at initialization with RuleGo's `utils/el` expression engine (the same `${...}` semantics as other template fields), over the standard chain environment (`metadata`, `msg`, `vars`, `global`, upstream node outputs and built-in functions, including `el` helpers such as `include`). Outside quotes, strings render as quoted SQL literals, numbers as numbers and booleans as `TRUE`/`FALSE`; inside `'...'`, `"..."` or backticks the value is escaped in place, so `'${metadata.id}'` still works. Metadata values are strings, so use explicit conversions such as `${int(metadata.n)}` for numeric positions, for example `LIMIT ${int(metadata.n)}`. A placeholder that evaluates to nothing fails the message instead of rendering an empty value, including a missing `metadata`, `vars` or `global` key such as a misspelled `${metadata.devcieId}`.
-- Query result `time` values and TIMESTAMP columns are integers in the server's `timestamp_precision` (`ms`, `us` or `ns`), not always nanoseconds. Duplicate result column names are returned as `name#2`, `name#3`.
-
 ## Logic Control Components
 
 Protocol-agnostic soft-PLC logic control nodes; wire them with `x/iotRead` / `x/iotWrite` for delayed actions and link-loss protection:

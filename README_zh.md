@@ -33,45 +33,6 @@
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | 仅写入 |
 
-### Apache IoTDB
-
-支持 Apache IoTDB 2.0.x，通过 REST 服务接入（`enable_rest_service=true`，默认端口 `18080`）：Table 模型使用 `/rest/table/v1/*`，Tree 模型使用 `/rest/v2/*`。可使用专用节点 `x/iotdbWrite` / `x/iotdbQuery`，或在通用节点中配置 `"driver": "iotdb"`。写入前需预先创建数据库、表或时间序列。
-
-| 配置项 | 说明 |
-|--------|------|
-| `model` | `table`（默认）或 `tree` |
-| `db` | 数据库，Table 模型必填 |
-| `devicePath` | Tree 模型设备路径模板，例如 `root.factory.${tags.site}.${tags.device}` |
-| `timestampPrecision` | 留空时使用服务端 `timestamp_precision`（通过 `SHOW VARIABLES` 读取，无 SYSTEM 权限的账号按 `now()` 量级判断）；配置值与服务端不一致时拒绝写入 |
-| `batchSize` / `timeoutMs` / `schemaCacheTtlMs` | 每个请求的行数（`1024`）、HTTP 超时（`10000`）、表结构缓存有效期（`60000`，负数关闭） |
-| `rowLimit` | 仅查询：单次查询允许返回的最大行数，超出时服务端返回错误 708 |
-
-```json
-{
-  "type": "x/tsdbWrite",
-  "configuration": {
-    "driver": "iotdb",
-    "model": "table",
-    "server": "http://127.0.0.1:18080",
-    "username": "root",
-    "password": "root",
-    "db": "factory",
-    "measurement": "power_meter",
-    "tags": [{"key": "device_id", "value": "${metadata.deviceId}"}],
-    "fields": [{"key": "voltage", "source": "voltage"}]
-  }
-}
-```
-
-- Table 模型名称不区分大小写：`deviceId` 匹配列 `deviceid`；仅大小写不同的两个键会被拒绝。FIELD 类型支持 `BOOLEAN`、`INT32`、`INT64`、`FLOAT`、`DOUBLE`、`TEXT`、`STRING`、`TIMESTAMP`（服务端精度的整数或 RFC 3339）和 `DATE`（`YYYY-MM-DD`）。写入不会覆盖已有 ATTRIBUTE 值。
-- Tree 模型：tags 用于填充 `devicePath`，fields 对应设备下的测点；SeriesPoint 输入（含 `fields` 对象）按原样写入。
-- 未带时间戳的行使用当前时间；同一节点写入的多条此类行按服务端精度依次递增（相差一个精度单位），窗口输出的多行不会互相覆盖。
-- 表和设备结构按节点缓存；遇到未知列或结构类错误时刷新一次后重试。
-- 一条消息可能拆成多个写入请求（按表和字段组合、Tree 设备或 `batchSize`）。后续请求失败时，同一消息中已成功的请求不会回滚，消息走 Failure。
-- 同一条消息内会按服务端精度转换时间后检查重复主键：Table 模型为“数据库 + 表 + 时间戳 + tags”，Tree 模型为“设备 + 测点 + 时间戳”。重复时消息写入失败，不会静默覆盖；Table 模型中即使两条记录字段集合不同，只要时间与 tags 相同也算重复。两个不同的纳秒时间戳转换后落入同一个值时，重复主键报错会注明转换后的精度。
-- 查询占位符在初始化时通过 RuleGo 的 `utils/el` 表达式引擎一次性编译（与其他模板字段相同的 `${...}` 语义），使用标准规则链环境（`metadata`、`msg`、`vars`、`global`、上游节点输出及内置函数，包括 `include` 等 `el` 辅助函数）。在引号外，字符串按带引号的 SQL 字面量渲染，数字按数值渲染，布尔值按 `TRUE`/`FALSE` 渲染；在 `'...'`、`"..."` 或反引号内按当前引号就地转义，因此 `'${metadata.id}'` 仍可使用。`metadata` 中的值是字符串，数字位置需使用显式表达式转换，例如 `LIMIT ${int(metadata.n)}`。占位符求值为空时消息直接失败，不会渲染为空值；`metadata`、`vars`、`global` 中不存在的键（例如拼错的 `${metadata.devcieId}`）同样报错。
-- 查询结果中的 `time` 和 TIMESTAMP 字段是服务端 `timestamp_precision`（`ms`、`us` 或 `ns`）的整数时间戳，不一定是纳秒。结果中重名的列返回为 `name#2`、`name#3`。
-
 ## 逻辑控制组件
 
 协议无关的软 PLC 式逻辑控制节点，与 `x/iotRead` / `x/iotWrite` 串接即可实现延时动作与失联保护：
