@@ -2,7 +2,7 @@
 
 [![Test](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml/badge.svg)](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml)
 
-[RuleGo](https://github.com/rulego/rulego) 的 IoT 协议组件库 — 统一采集（读/写）、时序落盘与软 PLC 式逻辑控制，覆盖 10 种工业协议和 5 种时序数据库。**兼容 10+ 种工业 IoT 协议、一套统一格式通用**：所有协议共用同一套点位配置结构与采集输出格式，切换协议只需修改 `driver` 字段。
+[RuleGo](https://github.com/rulego/rulego) 的 IoT 协议组件库 — 统一采集（读/写）、时序落盘与软 PLC 式逻辑控制，覆盖 10 种工业协议和 6 种时序数据库。**兼容 10+ 种工业 IoT 协议、一套统一格式通用**：所有协议共用同一套点位配置结构与采集输出格式，切换协议只需修改 `driver` 字段。
 
 [文档](https://rulego.cc/pages/iot-overview/)
 
@@ -28,6 +28,7 @@
 |------|------|------|------|
 | OpenGemini | ✅ | ✅ | Line protocol |
 | InfluxDB 2.x | ✅ | ✅ | Flux 查询 |
+| Apache IoTDB | ✅ | ✅ | Table REST v1 / Tree REST v2 |
 | TDengine | ✅ | ✅ | taosRestful (纯 Go) |
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | 仅写入 |

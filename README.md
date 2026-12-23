@@ -2,7 +2,7 @@
 
 [![Test](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml/badge.svg)](https://github.com/rulego/rulego-components-iot/actions/workflows/test.yml)
 
-IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unified acquisition (read/write), time-series storage, and soft-PLC logic control across 10 industrial protocols and 5 TSDB backends. **Compatible with 10+ industrial IoT protocols under one unified data format**: all protocols share the same point configuration structure and acquisition output format; switching protocols only requires changing the `driver` field.
+IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unified acquisition (read/write), time-series storage, and soft-PLC logic control across 10 industrial protocols and 6 TSDB backends. **Compatible with 10+ industrial IoT protocols under one unified data format**: all protocols share the same point configuration structure and acquisition output format; switching protocols only requires changing the `driver` field.
 
 [Doc](https://rulego.cc/en/pages/iot-overview/)
 
@@ -28,6 +28,7 @@ IoT protocol components for [RuleGo](https://github.com/rulego/rulego) — unifi
 |--------|-------|-------|-------|
 | OpenGemini | ✅ | ✅ | Line protocol |
 | InfluxDB 2.x | ✅ | ✅ | Flux query |
+| Apache IoTDB | ✅ | ✅ | Table REST v1 / Tree REST v2 |
 | TDengine | ✅ | ✅ | taosRestful (pure Go) |
 | TimescaleDB | ✅ | ✅ | PostgreSQL |
 | Prometheus Remote Write | ✅ | — | Write-only |

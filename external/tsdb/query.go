@@ -31,7 +31,7 @@ func init() {
 // QueryConfig defines the universal TSDB query configuration.
 // Connection and query fields (server/database, url/bucket/org/token, dsn/db, command/query) are parsed by the selected driver's query node.
 type QueryConfig struct {
-	Driver string `json:"driver" label:"Driver" desc:"TSDB driver: opengemini, influxdb, tdengine, timescaledb" required:"true"`
+	Driver string `json:"driver" label:"Driver" desc:"TSDB driver: opengemini, influxdb, iotdb, tdengine, timescaledb" required:"true"`
 }
 
 // QueryNode delegates queries to a concrete TSDB query node selected by driver.
@@ -62,6 +62,8 @@ func (x *QueryNode) Init(ruleConfig types.Config, configuration types.Configurat
 		return x.initDelegate(ruleConfig, configuration, "x/opengeminiQuery")
 	case "influxdb":
 		return x.initDelegate(ruleConfig, configuration, "x/influxdbQuery")
+	case "iotdb":
+		return x.initDelegate(ruleConfig, configuration, "x/iotdbQuery")
 	case "tdengine":
 		return x.initDelegate(ruleConfig, configuration, "x/tdengineQuery")
 	case "timescaledb":
@@ -101,5 +103,5 @@ func (x *QueryNode) Destroy() {
 
 // Desc returns the component description.
 func (x *QueryNode) Desc() string {
-	return "Universal time-series database query node. Supports OpenGemini, InfluxDB, TDengine, and TimescaleDB."
+	return "Universal time-series database query node. Supports OpenGemini, InfluxDB, Apache IoTDB, TDengine, and TimescaleDB."
 }

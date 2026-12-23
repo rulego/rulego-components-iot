@@ -95,6 +95,15 @@ jobs:
           --health-timeout 5s
           --health-retries 12
 
+      # Apache IoTDB - iotdb tsdb 驱动真实端到端（REST 服务，Table / Tree 模型）
+      iotdb:
+        image: apache/iotdb:2.0.12-standalone
+        ports:
+          - 18080:18080
+        env:
+          enable_rest_service: true
+          dn_rpc_address: 0.0.0.0
+
       # OpenGemini - opengemini tsdb 驱动真实端到端（host 用 8087 避开 influxdb 占用的 8086）
       opengemini:
         image: opengeminidb/opengemini-server:1.2.0
@@ -175,9 +184,11 @@ jobs:
         echo "跳过 Modbus 服务检查 (SKIP_MODBUS_TESTS=true)"
 
         # 等待时序数据库服务就绪（e2e 测试依赖；超时不阻断，测试侧自带就绪重试）
-        for port in 5432 8086 6030 6041 8087 8428; do
+        for port in 5432 8086 6030 6041 8087 8428 18080; do
           timeout 90 sh -c "until nc -z localhost $port; do echo \"等待端口 $port...\"; sleep 3; done" || echo "端口 $port 未就绪，相关 e2e 测试将 skip"
         done
+        # IoTDB 端口先于 REST 服务就绪，按 /ping 等待
+        timeout 120 sh -c 'until curl -sf -u root:root http://localhost:18080/ping > /dev/null; do echo "等待 IoTDB REST..."; sleep 3; done' || echo "IoTDB REST 未就绪"
 
     - name: Run tests with coverage
       env:
@@ -211,6 +222,9 @@ jobs:
         E2E_INFLUXDB_BUCKET: iot
         E2E_TDENGINE_DSN: root:taosdata@http(localhost:6041)/
         E2E_OPENGEMINI_ADDR: localhost:8087
+        E2E_IOTDB_URL: http://localhost:18080
+        E2E_IOTDB_USERNAME: root
+        E2E_IOTDB_PASSWORD: root
         E2E_S7_ADDR: localhost:102
         E2E_SNMP_ADDR: localhost
         E2E_MQTT_ADDR: tcp://localhost:1883
